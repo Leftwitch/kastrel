@@ -1,0 +1,9 @@
+pub mod browse;
+pub mod configs;
+pub mod downloads;
+pub mod help;
+pub mod home;
+pub mod installed;
+pub mod profiles;
+pub mod settings;
+pub mod game;

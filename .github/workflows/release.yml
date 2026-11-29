@@ -1,0 +1,167 @@
+# Builds Kastrel for Windows, Linux and macOS.
+#
+# - Pushing a tag `vX.Y.Z` (matching the version in Cargo.toml) builds all platforms and publishes
+#   a GitHub release with the archives and SHA256SUMS.txt. The in-app updater reads exactly these
+#   file names, so keep them in sync with `kastrel_core::update::asset_name`.
+# - "Run workflow" in the Actions tab builds everything as artifacts without publishing a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # repository the built app updates itself from
+  KASTREL_UPDATE_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            asset: kastrel-windows-x86_64.zip
+          - name: Linux
+            os: ubuntu-22.04
+            asset: kastrel-linux-x86_64.tar.gz
+          - name: macOS
+            os: macos-14
+            asset: kastrel-macos-universal.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml has version $version but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan1
+
+      - name: Test core
+        run: cargo test --release -p kastrel-core
+
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release -p kastrel
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/Kastrel.exe -DestinationPath dist/${{ matrix.asset }}
+
+      - name: Build and package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release -p kastrel
+          cargo run --release -p kastrel --example export_icon -- kastrel.png 256
+          mkdir -p dist pkg
+          cp target/release/Kastrel pkg/Kastrel
+          cp kastrel.png pkg/kastrel.png
+          cat > pkg/kastrel.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Kastrel
+          Comment=Mod manager for Thunderstore games
+          Exec=Kastrel %u
+          Icon=kastrel
+          Categories=Game;Utility;
+          MimeType=x-scheme-handler/ror2mm;
+          EOF
+          tar -czf dist/${{ matrix.asset }} -C pkg .
+
+      - name: Build and package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release -p kastrel --target aarch64-apple-darwin
+          cargo build --release -p kastrel --target x86_64-apple-darwin
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          app=pkg/Kastrel.app
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          lipo -create -output "$app/Contents/MacOS/Kastrel" \
+            target/aarch64-apple-darwin/release/Kastrel target/x86_64-apple-darwin/release/Kastrel
+          cargo run --release -p kastrel --example export_icon -- icon_1024.png 1024
+          mkdir kastrel.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s icon_1024.png --out kastrel.iconset/icon_${s}x${s}.png >/dev/null
+            sips -z $((s * 2)) $((s * 2)) icon_1024.png --out kastrel.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns kastrel.iconset -o "$app/Contents/Resources/kastrel.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Kastrel</string>
+            <key>CFBundleDisplayName</key><string>Kastrel</string>
+            <key>CFBundleIdentifier</key><string>io.github.kastrel</string>
+            <key>CFBundleExecutable</key><string>Kastrel</string>
+            <key>CFBundleIconFile</key><string>kastrel</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>CFBundleURLTypes</key>
+            <array><dict>
+              <key>CFBundleURLName</key><string>Thunderstore install link</string>
+              <key>CFBundleURLSchemes</key><array><string>ror2mm</string></array>
+            </dict></array>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$app"
+          tar -czf dist/${{ matrix.asset }} -C pkg Kastrel.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum kastrel-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Kastrel $GITHUB_REF_NAME" \
+            --generate-notes

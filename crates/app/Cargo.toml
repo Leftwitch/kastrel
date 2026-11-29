@@ -16,13 +16,13 @@ sysinfo = "0.31"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 log = "0.4"
-tray-icon = "0.21"
 resvg = "0.46"
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "gif", "bmp"] }
 raw-window-handle = "0.6"
 smallvec = "1"
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Graphics_Dwm", "Win32_UI_Controls"] }
 winreg = "0.55"
 

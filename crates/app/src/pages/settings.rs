@@ -593,6 +593,34 @@ impl Workspace {
             })).into_any_element(),
         });
         // ---------------- Behaviour
+        let auto_update = self.settings.check_updates;
+        let release_build = kastrel_core::update::repo().is_some();
+        let checking = matches!(self.update, UpdateState::Checking);
+        v.push(Entry {
+            cat: Category::Behaviour,
+            title: tr("Updates").into(),
+            desc: if release_build {
+                format!("{} v{}. {}", tr("Installed version:"), kastrel_core::APP_VERSION, tr("Kastrel looks for a new release once a day and asks before installing it."))
+            } else {
+                format!("{} v{}. {}", tr("Installed version:"), kastrel_core::APP_VERSION, tr("This copy was built locally and does not update itself."))
+            },
+            control: div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .when(release_build, |d| {
+                    d.child(Switch::new("upd-sw").checked(auto_update).label(tr("Automatically")).on_click(cx.listener(|this, c: &bool, _, cx| {
+                        this.settings.check_updates = *c;
+                        this.save_settings();
+                        cx.notify()
+                    })))
+                    .child(Button::new("upd-check").small().ghost().icon(IconName::RefreshCw).label(tr("Check now")).loading(checking).on_click(cx.listener(|this, _, _, cx| {
+                        this.check_for_update(true);
+                        cx.notify()
+                    })))
+                })
+                .into_any_element(),
+        });
         let tray = self.settings.tray_while_playing;
         v.push(Entry {
             cat: Category::Behaviour,

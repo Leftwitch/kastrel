@@ -166,6 +166,21 @@ pub enum Msg {
     MoveProgress { done: u64, total: u64 },
     MoveDone { folder: String, target: PathBuf, result: Result<(), Error> },
     Installed(std::sync::Arc<kastrel_core::detect::Installed>),
+    UpdateChecked { manual: bool, result: Result<Option<kastrel_core::update::Release>, Error> },
+    UpdateProgress { done: u64, total: u64 },
+    UpdateInstalled(Result<(), Error>),
+}
+
+/// Self-update progress shown in the status bar.
+#[derive(Clone, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Available(kastrel_core::update::Release),
+    Downloading { release: kastrel_core::update::Release, done: u64, total: u64 },
+    /// Installed, takes effect after a restart.
+    Ready(kastrel_core::update::Release),
 }
 
 /// Serial worker for profile-modifying operations.

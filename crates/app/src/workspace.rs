@@ -120,6 +120,7 @@ pub struct Workspace {
     pub browse: BrowseState,
     pub cfg: ConfigState,
     pub set: SettingsState,
+    pub update: UpdateState,
     pub home_search: Entity<InputState>,
     pending_errors: Vec<Error>,
     pending_toasts: Vec<String>,
@@ -207,6 +208,7 @@ impl Workspace {
             browse: BrowseState::new(window, cx),
             cfg: ConfigState::new(window, cx),
             set: SettingsState::new(window, cx),
+            update: UpdateState::Idle,
             home_search,
             pending_errors: vec![],
             pending_toasts: vec![],
@@ -244,6 +246,7 @@ impl Workspace {
         })
         .detach();
         ws.hwnd = crate::platform_win::hwnd(window).map(|h| h as isize);
+        ws.check_updates_if_due();
         ws.rebuild_games();
         // start-up page: last game if known
         let last = ws.settings.last_selected_game.clone();
@@ -459,6 +462,9 @@ impl Workspace {
                     self.hide_to_tray();
                 }
             }
+            Msg::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
+            Msg::UpdateProgress { done, total } => self.on_update_progress(done, total),
+            Msg::UpdateInstalled(result) => self.on_update_installed(result),
             Msg::Installed(i) => {
                 self.installed = i;
                 self.rebuild_games();
@@ -1651,7 +1657,7 @@ impl Workspace {
             )
     }
 
-    fn render_statusbar(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_statusbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let sid = self.sid();
         let sync = self.sync.get(&sid).cloned().unwrap_or_default();
@@ -1705,6 +1711,7 @@ impl Workspace {
                         d.child(div().flex().items_center().gap_1p5().child(icon(IconName::Download).size_3().text_color(p.accent)).child(t))
                     })
                     .when_some(self.undo.last(), |d, u| d.child(format!("{} {}", tr("Undo with Ctrl+Z:"), u.label())))
+                    .children(self.render_update_hint(cx))
                     .child(format!("v{}", kastrel_core::APP_VERSION)),
             )
     }

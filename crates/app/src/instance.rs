@@ -14,14 +14,35 @@ pub fn already_running() -> bool {
     let name: Vec<u16> = "Local\\Kastrel-SingleInstance\0".encode_utf16().collect();
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        // keep handle open for process lifetime
-        let _ = h;
-        GetLastError() == ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // don't hold the other instance's mutex alive (matters for `wait_for_previous`)
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            return true;
+        }
+        // ours: keep the handle open for the process lifetime
+        false
     }
 }
 #[cfg(not(windows))]
 pub fn already_running() -> bool {
     false
+}
+
+/// After an update the new process starts while the old one is still quitting: wait for it
+/// (up to `timeout`) instead of handing our arguments to an instance that is going away.
+/// Same result as [`already_running`], which must not be called again afterwards (a second call
+/// would find this process's own mutex).
+pub fn wait_for_previous(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if !already_running() {
+            return false;
+        }
+        if start.elapsed() >= timeout {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Hand our arguments to the running instance.

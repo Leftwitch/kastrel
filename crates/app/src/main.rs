@@ -8,11 +8,20 @@ mod logo;
 mod crop;
 mod profile_images;
 mod pages;
+#[cfg(windows)]
+mod platform_win;
+#[cfg(not(windows))]
+#[path = "platform_other.rs"]
 mod platform_win;
 mod state;
 mod theme;
+#[cfg(windows)]
+mod tray;
+#[cfg(not(windows))]
+#[path = "tray_other.rs"]
 mod tray;
 mod widgets;
+mod updates;
 mod workspace;
 
 use gpui_kit::component::TitleBar;
@@ -20,12 +29,20 @@ use gpui_kit::*;
 use workspace::Workspace;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     let app_dir = kastrel_core::paths::Paths::default_app_dir();
-    if instance::already_running() {
+    let other_instance = match args.iter().position(|a| a == kastrel_core::update::AFTER_UPDATE_ARG) {
+        Some(i) => {
+            args.remove(i);
+            instance::wait_for_previous(std::time::Duration::from_secs(15))
+        }
+        None => instance::already_running(),
+    };
+    if other_instance {
         instance::forward(&app_dir, &args);
         return;
     }
+    kastrel_core::update::cleanup();
     if let Err(e) = kastrel_core::paths::Paths::migrate_legacy_app_dir() {
         log::warn!("could not move the old JustModMan folder: {e}");
     }

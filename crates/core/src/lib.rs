@@ -22,6 +22,7 @@ pub mod profile;
 pub mod protocol;
 pub mod settings;
 pub mod thunderstore;
+pub mod update;
 pub mod version;
 pub mod yaml;
 

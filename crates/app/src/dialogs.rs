@@ -1262,3 +1262,65 @@ fn profile_customize_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut Ap
             ]))
     });
 }
+
+/// New release: notes and the choice to install, wait or skip this version.
+pub fn update(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| update_now(ws, window, cx));
+}
+
+fn update_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let UpdateState::Available(release) = ws.read(cx).update.clone() else { return };
+    window.open_dialog(cx, move |d, _, cx| {
+        let p = pal(cx, &ws);
+        let notes = if release.notes.trim().is_empty() { tr("No release notes.").to_string() } else { release.notes.clone() };
+        let page = release.page.clone();
+        let (skip_ws, install_ws) = (ws.clone(), ws.clone());
+        d.w(px(620.))
+            .title(format!("{} {}", tr("Update available:"), release.tag))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_sm()
+                    .child(div().text_color(p.muted).child(format!("{} v{} · {} {}", tr("Installed:"), kastrel_core::APP_VERSION, tr("New:"), release.tag)))
+                    .child(
+                        div()
+                            .id("update-notes")
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(p.surface)
+                            .child(gpui_kit::component::text::TextView::markdown("update-notes-md", notes).selectable(true)),
+                    )
+                    .child(Button::new("update-page").ghost().small().icon(IconName::ExternalLink).label(tr("Release page on GitHub")).on_click(move |_, _, cx| cx.open_url(&page))),
+            )
+            .footer(footer(vec![
+                Button::new("update-skip")
+                    .ghost()
+                    .label(tr("Skip this version"))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        skip_ws.update(cx, |this, cx| {
+                            this.skip_update();
+                            cx.notify()
+                        });
+                    })
+                    .into_any_element(),
+                close_btn("update-later", tr("Later")).into_any_element(),
+                Button::new("update-install")
+                    .primary()
+                    .icon(IconName::CloudDownload)
+                    .label(tr("Install update"))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        install_ws.update(cx, |this, cx| {
+                            this.install_update();
+                            cx.notify()
+                        });
+                    })
+                    .into_any_element(),
+            ]))
+    });
+}

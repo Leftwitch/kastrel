@@ -1,6 +1,6 @@
 # Kastrel
 
-A fast, native Thunderstore mod manager for Windows, written in Rust with [GPUI](https://gpui.rs) (via gpui-kit).
+A fast, native Thunderstore mod manager, written in Rust with [GPUI](https://gpui.rs) (via gpui-kit).
 It replaces r2modman and stays compatible with it: profiles, `mods.yml`, `.r2z` exports, profile codes and the Thunderstore "Install with Mod Manager" links work the same way.
 
 ## Highlights
@@ -16,26 +16,50 @@ It replaces r2modman and stays compatible with it: profiles, `mods.yml`, `.r2z` 
 
 See [FEATURES.md](FEATURES.md) for the full comparison with r2modman 3.2.21.
 
+## Download
+Builds for Windows, macOS and Linux are attached to each [release](../../releases):
+
+| Platform | File |
+|---|---|
+| Windows (x64) | `kastrel-windows-x86_64.zip`, contains the portable `Kastrel.exe` |
+| macOS (Apple Silicon and Intel) | `kastrel-macos-universal.tar.gz`, contains `Kastrel.app` |
+| Linux (x64) | `kastrel-linux-x86_64.tar.gz`, contains the `Kastrel` binary, an icon and a `.desktop` file |
+
+Windows is the main platform. The macOS and Linux builds are new and untested: game detection and launching have only been tried on Windows so far, and there is no tray mode on those systems yet.
+
+The macOS app is not notarized. On first start, right-click it and choose Open, or run `xattr -dr com.apple.quarantine Kastrel.app`.
+
+## Updates
+Release builds look for a new version once a day (Settings, Behaviour, Updates) and ask before installing anything. An update is downloaded from the GitHub release, checked against `SHA256SUMS.txt` and takes effect after a restart. Builds made locally do not update themselves.
+
 ## Build & run
-Requirements: Rust (stable) and the Visual Studio Build Tools (MSVC).
+Requirements: Rust (stable). On Windows also the Visual Studio Build Tools (MSVC). On Linux the packages listed in `.github/workflows/release.yml`.
 
 ```powershell
 cargo run -p kastrel --release
 ```
 
-The executable is `target\release\Kastrel.exe`. It is portable: just copy it anywhere.
+The executable is `target\release\Kastrel.exe` (`target/release/Kastrel` elsewhere).
 
 Tests:
 
 ```powershell
-cargo test -p kastrel-core                                   # unit tests
+cargo test -p kastrel-core                                        # unit tests
+cargo test -p kastrel                                             # app tests (translations)
 cargo test -p kastrel-core --test live -- --ignored --nocapture   # live test against Thunderstore
 ```
 
+## Releasing
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`).
+2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+3. The `Release` workflow builds all three platforms, writes `SHA256SUMS.txt` and publishes the release. Running the workflow by hand from the Actions tab only builds, without publishing.
+
+The updater can only reach releases of a public repository.
+
 ## Layout
-- `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser).
-- `crates/app`: the GPUI app (workspace, pages, dialogs, tray, single instance, i18n).
+- `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser, self-update).
+- `crates/app`: the GPUI app (workspace, pages, dialogs, tray, single instance, i18n, updater UI).
 - `docs/`: specifications of r2modman's behaviour that the compatibility work is based on.
 - `tools/`: PowerShell helpers for screenshots and UI automation during development.
 
-Data lives in `%APPDATA%\Kastrel`. The mod data folder is `%APPDATA%\Kastrel\data` by default and can be changed under Settings → Data & folders.
+Data lives in `%APPDATA%\Kastrel` (`~/Library/Application Support/Kastrel` on macOS, `~/.config/Kastrel` on Linux). The mod data folder is `Kastrel/data` inside it by default and can be changed under Settings, Data & folders. Older versions named JustModMan are moved over on first start.

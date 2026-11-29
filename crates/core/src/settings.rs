@@ -40,6 +40,12 @@ pub struct GlobalSettings {
     pub game_storage: std::collections::HashMap<String, String>,
     /// Sidebar shown as a narrow icon rail.
     pub sidebar_collapsed: bool,
+    /// Look for a new release on start (at most once a day).
+    pub check_updates: bool,
+    /// Unix time of the last update check.
+    pub last_update_check: i64,
+    /// Release tag the user chose to skip.
+    pub skipped_update: String,
 }
 
 impl Default for GlobalSettings {
@@ -70,6 +76,9 @@ impl Default for GlobalSettings {
             window_maximized: false,
             game_storage: Default::default(),
             sidebar_collapsed: false,
+            check_updates: true,
+            last_update_check: 0,
+            skipped_update: String::new(),
         }
     }
 }

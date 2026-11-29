@@ -518,6 +518,7 @@ static DE: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("This copy was built locally and does not update itself.", "Diese Kopie wurde lokal gebaut und aktualisiert sich nicht selbst."),
         ("Automatically", "Automatisch"),
         ("Check now", "Jetzt prüfen"),
+        ("Or: a mod needs at least one of these categories. And: it needs all of them. Exclude: it must have none of them.", "Oder: Eine Mod braucht mindestens eine dieser Kategorien. Und: Sie braucht alle. Ausschließen: Sie darf keine davon haben."),
         ("Kastrel is waiting for the game to close", "Kastrel wartet, bis das Spiel beendet ist"),
         ("found in r2modman. Profiles, mod lists and configs are fully compatible.", "in r2modman gefunden. Profile, Mod-Listen und Configs sind voll kompatibel."),
         ("Copy: Kastrel gets its own copy and r2modman stays untouched. Share: both apps use r2modman's folder, so changes show up in both.", "Kopieren: Kastrel bekommt eine eigene Kopie, r2modman bleibt unverändert. Mitnutzen: Beide Apps verwenden den r2modman-Ordner, Änderungen sind in beiden sichtbar."),

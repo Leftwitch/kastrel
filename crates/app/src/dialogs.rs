@@ -797,7 +797,7 @@ pub fn filters(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().text_xs().text_color(p.muted).child("Any of: mods must contain at least one of these categories. All of: must contain all of them. Exclude: cannot contain any of them."))
+                    .child(div().text_xs().text_color(p.muted).child(tr("Or: a mod needs at least one of these categories. And: it needs all of them. Exclude: it must have none of them.")))
                     .child(div().id("cat-list").max_h(px(360.)).overflow_y_scroll().flex().flex_col().children(rows))
                     .child(Checkbox::new("nsfw").label(tr("Allow NSFW (potentially explicit) mods")).checked(f.allow_nsfw).on_click(move |c, window, cx| {
                         let c = *c;

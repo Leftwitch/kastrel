@@ -103,7 +103,7 @@ jobs:
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
           lipo -create -output "$app/Contents/MacOS/Kastrel" \
             target/aarch64-apple-darwin/release/Kastrel target/x86_64-apple-darwin/release/Kastrel
-          cargo run --release -p kastrel --example export_icon -- icon_1024.png 1024
+          cargo run --release -p kastrel --target aarch64-apple-darwin --example export_icon -- icon_1024.png 1024
           mkdir kastrel.iconset
           for s in 16 32 128 256 512; do
             sips -z $s $s icon_1024.png --out kastrel.iconset/icon_${s}x${s}.png >/dev/null

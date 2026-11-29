@@ -28,6 +28,7 @@ Builds for Windows, macOS and Linux are attached to each [release](../../release
 Windows is the main platform. The macOS and Linux builds are new and untested: game detection and launching have only been tried on Windows so far, and there is no tray mode on those systems yet.
 
 The macOS app is not notarized. On first start, right-click it and choose Open, or run `xattr -dr com.apple.quarantine Kastrel.app`.
+The Windows build is not code-signed, so SmartScreen may warn on first start; choose "More info" and "Run anyway".
 
 ## Updates
 Release builds look for a new version once a day (Settings, Behaviour, Updates) and ask before installing anything. An update is downloaded from the GitHub release, checked against `SHA256SUMS.txt` and takes effect after a restart. Builds made locally do not update themselves.

@@ -48,7 +48,7 @@ fn main() {
     }
     let _ = std::fs::create_dir_all(&app_dir);
     // Register ror2mm:// if nobody handles it yet, or if it still points to the old JustModMan exe.
-    let stale = |cmd: &str| cmd.to_lowercase().contains("justmodman");
+    let stale = |cmd: &str| cmd.to_lowercase().contains("justmodman.exe");
     if kastrel_core::protocol::registered_command().is_none_or(|c| stale(&c)) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = kastrel_core::protocol::register(&exe);

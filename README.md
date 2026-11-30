@@ -1,68 +1,80 @@
-# Kastrel
+<p align="center">
+  <img src="docs/images/logo.png" width="96" alt="Kastrel logo">
+</p>
 
-A fast, native Thunderstore mod manager, written in Rust with [GPUI](https://gpui.rs) (via gpui-kit).
-It replaces r2modman and stays compatible with it: profiles, `mods.yml`, `.r2z` exports, profile codes and the Thunderstore "Install with Mod Manager" links work the same way.
+<h1 align="center">Kastrel</h1>
 
-## Highlights
-- **Automatic game detection.** Steam libraries (`libraryfolders.vdf` / `appmanifest`), Epic (`LauncherInstalled.dat`) and Xbox, read on demand. No list of 350 games to scroll through.
-- **Translucent dark UI** (Windows acrylic), with your choice of accent colour, in English or German.
-- **Works like a normal desktop app.** Ctrl+Z/Ctrl+Y, multi-select (Ctrl/Shift), Delete and Space, drag & drop for the load order, right-click menus, back and forward (Alt+←/→, mouse side buttons), breadcrumb navigation, dialogs.
-- **Tray mode.** "Play modded" hides the window in the system tray and brings it back when the game exits.
-- **Thunderstore browser** with a virtualised list of all mods, README/CHANGELOG/dependencies, category filters and version selection. Dependencies are resolved automatically.
-- **Config editor.** A structured BepInEx `.cfg` editor (switches, dropdowns, multi-select) plus a raw editor with syntax highlighting. Saving only changes the edited lines.
-- **Profiles.** Create, rename, duplicate and delete (undo with Ctrl+Z). Import and export as a code or an `.r2z` file. Drop `.r2z`, `.zip` or `.dll` files onto the window to import them.
-- **Mod loaders.** All 15 loaders from the Thunderstore ecosystem: BepInEx, MelonLoader, Northstar, GDWeave, ReturnOfModding, Shimloader, Lovely, …
-- **Bring over r2modman.** On first start you can copy your r2modman profiles or share r2modman's data folder.
+<p align="center">
+  A simple, fast mod manager for Thunderstore games like Lethal Company, R.E.P.O., PEAK and Risk of Rain 2.
+</p>
 
-See [FEATURES.md](FEATURES.md) for the full comparison with r2modman 3.2.21.
+<p align="center">
+  <a href="../../releases/latest/download/kastrel-windows-x86_64-setup.exe"><b>⬇️ Download for Windows</b></a>
+  &nbsp;·&nbsp;
+  <a href="../../releases/latest">All downloads</a>
+</p>
 
-## Download
-Builds for Windows, macOS and Linux are attached to each [release](../../releases):
+![Kastrel showing the mods of a Lethal Company profile](docs/images/installed.png)
 
-| Platform | File |
+## 👋 What is this?
+
+Kastrel installs and manages mods for your games. You pick a game, click "Install" on the mods you want, and press "Play modded". Kastrel takes care of the rest: it downloads everything a mod needs, puts the files in the right place and starts the game with your mods.
+
+If you used r2modman before, you will feel at home. Kastrel works with the same profiles, the same share codes and the same "Install with Mod Manager" buttons on thunderstore.io.
+
+## ✨ What it can do
+
+- 🎮 **Finds your games by itself.** Games from Steam, Epic Games and Xbox show up right away. No scrolling through a list of 300 games.
+- 🔎 **Browse all of Thunderstore.** Search, sort, filter by category and read each mod's description and changelog. Mods that other mods need are installed for you.
+- 📁 **Profiles.** Keep different mod setups side by side, for example one for playing with friends and one for solo runs. Give each profile its own picture or emoji.
+- 🔗 **Share with friends.** Send a profile as a short code or a file, and your friends get exactly the same mods.
+- ⚙️ **Change mod settings without a text editor.** Switches, dropdowns and text fields instead of raw config files.
+- ↩️ **Undo.** Removed the wrong mod? Press Ctrl+Z.
+- 🖱️ **Feels like a normal app.** Drag and drop to sort, right click menus, keyboard shortcuts, and you can drop mod files onto the window to add them.
+- 🌍 **English and German.**
+- 🔄 **Updates itself.** Kastrel tells you when a new version is out and asks before installing it.
+
+## 📸 Screenshots
+
+| Your games | Find new mods |
 |---|---|
-| Windows (x64) | `kastrel-windows-x86_64-setup.exe`, the installer (recommended) |
-| Windows (x64), portable | `kastrel-windows-x86_64.zip`, contains `Kastrel.exe` to run from any folder |
-| macOS (Apple Silicon and Intel) | `kastrel-macos-universal.tar.gz`, contains `Kastrel.app` |
-| Linux (x64) | `kastrel-linux-x86_64.tar.gz`, contains the `Kastrel` binary, an icon and a `.desktop` file |
+| ![All detected games](docs/images/games.png) | ![Browsing Thunderstore](docs/images/browse.png) |
 
-Windows is the main platform. The macOS and Linux builds are new and untested: game detection and launching have only been tried on Windows so far, and there is no tray mode on those systems yet.
+| Mod settings | |
+|---|---|
+| ![Editing a config file](docs/images/config.png) | |
 
-The macOS app is not notarized. On first start, right-click it and choose Open, or run `xattr -dr com.apple.quarantine Kastrel.app`.
-The installer sets Kastrel up for your user only, in `%LOCALAPPDATA%\Programs\Kastrel`, with a Start menu entry and no admin prompt. Uninstall it under Settings, Apps; your profiles in `%APPDATA%\Kastrel` stay.
-The Windows files are not code-signed, so SmartScreen may warn on first start; choose "More info" and "Run anyway".
+## 🚀 Getting started
 
-## Updates
-Release builds look for a new version once a day (Settings, Behaviour, Updates) and ask before installing anything. An update is downloaded from the GitHub release, checked against `SHA256SUMS.txt` and takes effect after a restart. The installed and the portable Windows version update the same way: `Kastrel.exe` is replaced in place, and for the installed one the version shown in the Windows settings is updated too. Builds made locally do not update themselves.
+1. Download **[kastrel-windows-x86_64-setup.exe](../../releases/latest/download/kastrel-windows-x86_64-setup.exe)** and open it.
+2. Click through the setup. It does not need admin rights.
+3. Open Kastrel and click your game.
+4. Go to **Browse**, find a mod you like and click **Install**.
+5. Press **Play modded**. Have fun! 🎉
 
-## Build & run
-Requirements: Rust (stable). On Windows also the Visual Studio Build Tools (MSVC). On Linux the packages listed in `.github/workflows/release.yml`.
+Want to try it without installing? Grab the [portable version](../../releases/latest/download/kastrel-windows-x86_64.zip), unzip it anywhere and start `Kastrel.exe`.
 
-```powershell
-cargo run -p kastrel --release
-```
+## 🔁 Coming from r2modman?
 
-The executable is `target\release\Kastrel.exe` (`target/release/Kastrel` elsewhere).
+When you start Kastrel for the first time, it offers to bring over your r2modman profiles. You can copy them, or let both apps use the same folder. Nothing is deleted, so r2modman keeps working as before.
 
-Tests:
+## ❓ Questions
 
-```powershell
-cargo test -p kastrel-core                                        # unit tests
-cargo test -p kastrel                                             # app tests (translations)
-cargo test -p kastrel-core --test live -- --ignored --nocapture   # live test against Thunderstore
-```
+**Windows says "Windows protected your PC".**
+Kastrel is new and not signed with a paid certificate yet, so Windows does not know it. Click "More info" and then "Run anyway".
 
-## Releasing
-1. Set the new version in `Cargo.toml` (`[workspace.package] version`).
-2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. The `Release` workflow builds all three platforms plus the Windows installer (`installer/kastrel.iss`, Inno Setup), writes `SHA256SUMS.txt` and publishes the release. Running the workflow by hand from the Actions tab only builds, without publishing.
+**Where are my mods and profiles?**
+In `%APPDATA%\Kastrel`. You can move the mod folder to another drive in Settings.
 
-The updater can only reach releases of a public repository.
+**How do I uninstall it?**
+Windows Settings, Apps, Kastrel, Uninstall. Your profiles stay on your PC in case you come back.
 
-## Layout
-- `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser, self-update).
-- `crates/app`: the GPUI app (workspace, pages, dialogs, tray, single instance, i18n, updater UI).
-- `docs/`: specifications of r2modman's behaviour that the compatibility work is based on.
-- `tools/`: PowerShell helpers for screenshots and UI automation during development.
+**Does it work on Mac or Linux?**
+There are builds for both on the [downloads page](../../releases/latest), but they have not been tested on real machines yet. Windows is where Kastrel is at home for now. If you try it on Mac or Linux, please tell us how it went.
 
-Data lives in `%APPDATA%\Kastrel` (`~/Library/Application Support/Kastrel` on macOS, `~/.config/Kastrel` on Linux). The mod data folder is `Kastrel/data` inside it by default and can be changed under Settings, Data & folders. Older versions named JustModMan are moved over on first start.
+**Something is broken.**
+Please [open an issue](../../issues) and describe what happened. A screenshot helps a lot.
+
+## 🛠️ For developers
+
+Kastrel is written in Rust. How to build it, run the tests and make a release is described in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). A detailed comparison with r2modman is in [FEATURES.md](FEATURES.md).

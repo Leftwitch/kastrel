@@ -208,8 +208,41 @@ pub fn install(release: &Release, mut progress: impl FnMut(u64, u64)) -> Result<
         return replace_bundle(&bundle, &bytes);
     }
     let new_exe = extract_exe(&bytes, asset)?;
-    replace_exe(&exe, &new_exe)
+    replace_exe(&exe, &new_exe)?;
+    record_installed_version(&exe, &release.version.to_string());
+    Ok(())
 }
+
+/// Uninstall entry written by the Windows installer (`installer/kastrel.iss`, AppId + `_is1`).
+#[cfg(windows)]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9CD104E7-8660-4B18-9CAC-F11EC59025C8}_is1";
+
+/// Folder the installer put Kastrel in, if `exe` is that installed copy (not a portable one).
+#[cfg(windows)]
+fn installed_dir(exe: &Path) -> Option<std::path::PathBuf> {
+    use winreg::enums::*;
+    let key = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(UNINSTALL_KEY).ok()?;
+    let location: String = key.get_value("InstallLocation").ok()?;
+    let dir = fsutil::real_path(Path::new(location.trim_end_matches(['\u{5c}', '/'])));
+    let exe_dir = fsutil::real_path(exe.parent()?);
+    exe_dir.as_os_str().eq_ignore_ascii_case(dir.as_os_str()).then_some(dir)
+}
+
+/// Keeps "Installed apps" in the Windows settings showing the right version after an in-place
+/// update. Does nothing for portable copies.
+#[cfg(windows)]
+fn record_installed_version(exe: &Path, version: &str) {
+    use winreg::enums::*;
+    if installed_dir(exe).is_none() {
+        return;
+    }
+    if let Ok(key) = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(UNINSTALL_KEY, KEY_SET_VALUE) {
+        let _ = key.set_value("DisplayVersion", &version);
+    }
+}
+
+#[cfg(not(windows))]
+fn record_installed_version(_exe: &Path, _version: &str) {}
 
 /// `/Applications/Kastrel.app` for `/Applications/Kastrel.app/Contents/MacOS/Kastrel` (macOS only).
 fn app_bundle(exe: &Path) -> Option<std::path::PathBuf> {

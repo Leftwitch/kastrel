@@ -1,15 +1,22 @@
 # Builds Kastrel for Windows, Linux and macOS.
 #
 # - Pushing a tag `vX.Y.Z` (matching the version in Cargo.toml) builds all platforms and publishes
-#   a GitHub release with the archives and SHA256SUMS.txt. The in-app updater reads exactly these
-#   file names, so keep them in sync with `kastrel_core::update::asset_name`.
-# - "Run workflow" in the Actions tab builds everything as artifacts without publishing a release.
+#   a GitHub release with the archives, the Windows installer and SHA256SUMS.txt.
+#   The in-app updater reads exactly these file names, so keep them in sync with `kastrel_core::update::asset_name`.
+# - "Run workflow" in the Actions tab builds as artifacts without publishing a release, either all
+#   platforms or only Windows (much cheaper: macOS runners cost the most minutes).
 name: Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build
+        type: choice
+        options: [all, windows]
+        default: all
 
 permissions:
   contents: write
@@ -25,16 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            asset: kastrel-windows-x86_64.zip
-          - name: Linux
-            os: ubuntu-22.04
-            asset: kastrel-linux-x86_64.tar.gz
-          - name: macOS
-            os: macos-latest
-            asset: kastrel-macos-universal.tar.gz
+        # all three platforms, or only Windows when a manual run asks for that
+        include: ${{ fromJSON(inputs.platforms == 'windows' && '[{"name":"Windows","os":"windows-latest","asset":"kastrel-windows-x86_64.zip"}]' || '[{"name":"Windows","os":"windows-latest","asset":"kastrel-windows-x86_64.zip"},{"name":"Linux","os":"ubuntu-22.04","asset":"kastrel-linux-x86_64.tar.gz"},{"name":"macOS","os":"macos-latest","asset":"kastrel-macos-universal.tar.gz"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +71,18 @@ jobs:
           cargo build --release -p kastrel
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path target/release/Kastrel.exe -DestinationPath dist/${{ matrix.asset }}
+
+      - name: Build installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo run --release -p kastrel --example export_icon -- installer/kastrel.ico
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$version" "/DSourceExe=$PWD\target\release\Kastrel.exe" "/DOutputDir=$PWD\dist" "/DRepoUrl=${{ github.server_url }}/${{ github.repository }}" installer\kastrel.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
 
       - name: Build and package (Linux)
         if: runner.os == 'Linux'
@@ -139,7 +150,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          # Windows also has kastrel-windows-x86_64-setup.exe
+          path: dist/*
           if-no-files-found: error
 
   release:

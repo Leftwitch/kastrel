@@ -21,17 +21,19 @@ Builds for Windows, macOS and Linux are attached to each [release](../../release
 
 | Platform | File |
 |---|---|
-| Windows (x64) | `kastrel-windows-x86_64.zip`, contains the portable `Kastrel.exe` |
+| Windows (x64) | `kastrel-windows-x86_64-setup.exe`, the installer (recommended) |
+| Windows (x64), portable | `kastrel-windows-x86_64.zip`, contains `Kastrel.exe` to run from any folder |
 | macOS (Apple Silicon and Intel) | `kastrel-macos-universal.tar.gz`, contains `Kastrel.app` |
 | Linux (x64) | `kastrel-linux-x86_64.tar.gz`, contains the `Kastrel` binary, an icon and a `.desktop` file |
 
 Windows is the main platform. The macOS and Linux builds are new and untested: game detection and launching have only been tried on Windows so far, and there is no tray mode on those systems yet.
 
 The macOS app is not notarized. On first start, right-click it and choose Open, or run `xattr -dr com.apple.quarantine Kastrel.app`.
-The Windows build is not code-signed, so SmartScreen may warn on first start; choose "More info" and "Run anyway".
+The installer sets Kastrel up for your user only, in `%LOCALAPPDATA%\Programs\Kastrel`, with a Start menu entry and no admin prompt. Uninstall it under Settings, Apps; your profiles in `%APPDATA%\Kastrel` stay.
+The Windows files are not code-signed, so SmartScreen may warn on first start; choose "More info" and "Run anyway".
 
 ## Updates
-Release builds look for a new version once a day (Settings, Behaviour, Updates) and ask before installing anything. An update is downloaded from the GitHub release, checked against `SHA256SUMS.txt` and takes effect after a restart. Builds made locally do not update themselves.
+Release builds look for a new version once a day (Settings, Behaviour, Updates) and ask before installing anything. An update is downloaded from the GitHub release, checked against `SHA256SUMS.txt` and takes effect after a restart. The installed and the portable Windows version update the same way: `Kastrel.exe` is replaced in place, and for the installed one the version shown in the Windows settings is updated too. Builds made locally do not update themselves.
 
 ## Build & run
 Requirements: Rust (stable). On Windows also the Visual Studio Build Tools (MSVC). On Linux the packages listed in `.github/workflows/release.yml`.
@@ -53,7 +55,7 @@ cargo test -p kastrel-core --test live -- --ignored --nocapture   # live test ag
 ## Releasing
 1. Set the new version in `Cargo.toml` (`[workspace.package] version`).
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. The `Release` workflow builds all three platforms, writes `SHA256SUMS.txt` and publishes the release. Running the workflow by hand from the Actions tab only builds, without publishing.
+3. The `Release` workflow builds all three platforms plus the Windows installer (`installer/kastrel.iss`, Inno Setup), writes `SHA256SUMS.txt` and publishes the release. Running the workflow by hand from the Actions tab only builds, without publishing.
 
 The updater can only reach releases of a public repository.
 

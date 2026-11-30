@@ -118,23 +118,54 @@ pub fn save_pictures(file: &Path, pictures: &HashMap<u64, (String, String)>) {
     }
 }
 
-/// A drawn face for a player, from DiceBear (style "thumbs", public domain).
-///
-/// The same name gives the same face on every computer. The name itself stays here: the
-/// service only gets a number computed from it.
-pub fn avatar_url(name: &str) -> String {
-    // FNV-1a, because the standard hasher may change between Rust versions
+/// DiceBear styles for players' faces, picked for outlines that differ even when small: a
+/// robot, a pixel person, a drawn person in colour and a line drawing. All of them may be used
+/// without naming their makers (public domain, Bottts "free for personal and commercial use").
+const FACE_STYLES: [&str; 4] = ["bottts", "pixel-art", "open-peeps", "notionists"];
+
+/// Background colours of the faces. Eleven and four share no divisor, so neighbouring slots
+/// differ in both, and the first 44 slots of a room all look different.
+pub const FACE_COLORS: [u32; 11] = [0xf87171, 0xfb923c, 0xfacc15, 0xa3e635, 0x2dd4bf, 0x38bdf8, 0x818cf8, 0xc084fc, 0xf472b6, 0x4ade80, 0x94a3b8];
+
+/// FNV-1a of the name, because the standard hasher may change between Rust versions.
+fn name_hash(name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.trim().to_lowercase().bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("https://api.dicebear.com/9.x/thumbs/png?seed={h:016x}&size=128")
+    h
+}
+
+/// Style and colour of a player's face. By slot, so everyone in a room sees the same, and
+/// by name where the slot is not known.
+fn face_look(name: &str, slot: Option<i64>) -> (&'static str, u32) {
+    let (style, color) = match slot {
+        Some(s) if s > 0 => (s as usize % FACE_STYLES.len(), s as usize % FACE_COLORS.len()),
+        _ => {
+            let h = name_hash(name);
+            ((h % FACE_STYLES.len() as u64) as usize, ((h / FACE_STYLES.len() as u64) % FACE_COLORS.len() as u64) as usize)
+        }
+    };
+    (FACE_STYLES[style], FACE_COLORS[color])
+}
+
+/// The background colour of a player's face, for what stands in while it loads.
+pub fn avatar_color(name: &str, slot: Option<i64>) -> u32 {
+    face_look(name, slot).1
+}
+
+/// A drawn face for a player, from DiceBear. The name itself stays here: the service only
+/// gets a number computed from it.
+pub fn avatar_url(name: &str, slot: Option<i64>) -> String {
+    let (style, color) = face_look(name, slot);
+    format!("https://api.dicebear.com/9.x/{style}/png?seed={:016x}&size=128&backgroundColor={color:06x}&backgroundType=solid", name_hash(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn store_pictures_are_read_without_their_cache_stamp() {
@@ -146,10 +177,22 @@ mod tests {
 
     #[test]
     fn a_face_belongs_to_a_name_without_naming_it() {
-        assert_eq!(avatar_url("Mag"), avatar_url(" mag "));
-        assert_ne!(avatar_url("Mag"), avatar_url("Tim"));
-        assert!(!avatar_url("Secret Name").to_lowercase().contains("secret"));
-        assert_eq!(avatar_url(""), "https://api.dicebear.com/9.x/thumbs/png?seed=cbf29ce484222325&size=128");
+        assert_eq!(avatar_url("Mag", None), avatar_url(" mag ", None));
+        assert_eq!(avatar_url("Mag", Some(3)), avatar_url("Mag", Some(3)));
+        assert_ne!(avatar_url("Mag", Some(3)), avatar_url("Tim", Some(3)));
+        assert!(!avatar_url("Secret Name", Some(2)).to_lowercase().contains("secret"));
+        assert_eq!(avatar_url("", Some(1)), "https://api.dicebear.com/9.x/pixel-art/png?seed=cbf29ce484222325&size=128&backgroundColor=fb923c&backgroundType=solid");
+    }
+
+    #[test]
+    fn players_of_a_room_look_different() {
+        let looks: HashSet<(&str, u32)> = (1..=44).map(|s| face_look("x", Some(s))).collect();
+        assert_eq!(looks.len(), 44);
+        for s in 1..44 {
+            let (a, b) = (face_look("x", Some(s)), face_look("x", Some(s + 1)));
+            assert!(a.0 != b.0 && a.1 != b.1, "slots {s} and {} look alike", s + 1);
+        }
+        assert_eq!(avatar_color("x", Some(5)), face_look("y", Some(5)).1);
     }
 
     #[test]

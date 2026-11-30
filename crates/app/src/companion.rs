@@ -69,6 +69,8 @@ struct Art {
     pictures_file: PathBuf,
     ptx: Sender<(u64, Option<(String, String)>)>,
     prx: Receiver<(u64, Option<(String, String)>)>,
+    /// Slots of the room's players by name: a player's face follows their slot.
+    slots: HashMap<String, i64>,
 }
 
 impl Art {
@@ -79,7 +81,7 @@ impl Art {
         let (ptx, prx) = channel();
         let pictures_file = file.with_file_name("steam-pictures.json");
         let pictures = art::load_pictures(&pictures_file).into_iter().map(|(id, p)| (id, Some(p))).collect();
-        Self { images: Images::new(image_cache), covers, ids, pending: HashSet::new(), file, tx, rx, pictures, asked: HashSet::new(), pictures_file, ptx, prx }
+        Self { images: Images::new(image_cache), covers, ids, pending: HashSet::new(), file, tx, rx, pictures, asked: HashSet::new(), pictures_file, ptx, prx, slots: HashMap::new() }
     }
 
     fn steam_id(&mut self, game: &str) -> Option<u64> {
@@ -113,7 +115,8 @@ impl Art {
 
     /// The drawn face of a player.
     fn face(&mut self, name: &str) -> Option<PathBuf> {
-        self.images.get(&art::avatar_url(name))
+        let slot = self.slots.get(name).copied();
+        self.images.get(&art::avatar_url(name, slot))
     }
 
     /// Wide picture of a game.
@@ -261,6 +264,13 @@ fn item_icon(flags: i64) -> IconName {
     } else {
         IconName::Package
     }
+}
+
+/// Where a place of the own world stands in a list: what someone asked for comes first (urgent
+/// requests before the others), then what lets someone go on, then what is handy, then the rest.
+fn world_order(st: &State, w: &WorldItem) -> (u8, bool, bool) {
+    let asked = st.hints.iter().filter(|h| h.in_my_world && !h.found && h.location == w.location && h.receiving == w.receiver).map(|h| if h.status == 30 { 0 } else { 1 }).min().unwrap_or(2);
+    (if w.checked { 3 } else { asked }, w.flags & 1 == 0, w.flags & 2 == 0)
 }
 
 fn important(flags: i64) -> bool {
@@ -478,7 +488,8 @@ impl Companion {
     /// (or without a connection) their initial on a colour of their own stands in.
     fn avatar(&mut self, name: &str, size: f32) -> Div {
         let face = self.art.face(name);
-        let hue = name_hue(name);
+        let c = art::avatar_color(name, self.art.slots.get(name).copied());
+        let color: Hsla = rgb3((c >> 16) as u8, (c >> 8) as u8, c as u8);
         let initial: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
         div()
             .size(px(size))
@@ -490,9 +501,8 @@ impl Companion {
             .justify_center()
             .map(|d| match face {
                 Some(f) => d.child(img(f).size_full().rounded_full().object_fit(ObjectFit::Cover)),
-                None => d
-                    .bg(linear_gradient(145., linear_color_stop(hsla(hue, 0.6, 0.48, 1.), 0.), linear_color_stop(hsla((hue + 0.08) % 1., 0.6, 0.32, 1.), 1.)))
-                    .text_color(hsla(0., 0., 1., 0.95)).text_size(px(size * 0.44)).font_weight(FontWeight::BOLD).child(initial),
+                // the same colour the face will have, so nothing flashes when it arrives
+                None => d.bg(color).text_color(hsla(0., 0., 0.08, 0.9)).text_size(px(size * 0.44)).font_weight(FontWeight::BOLD).child(initial),
             })
     }
 
@@ -729,7 +739,7 @@ impl Companion {
                     .child(div().h(px(20.)).flex().items_center().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(item_color(&p, w.flags)).child(div().truncate().child(w.item.clone())))
                     .child(fact(&p, IconName::MapPin, w.location.clone())),
             )
-            .when(asked && !w.checked, |d| d.child(pill(tr("Asked for"), item_color(&p, 0b001))))
+            .when(asked && !w.checked, |d| d.child(pill(tr("Has a hint"), p.warning)))
             .when(w.checked, |d| d.child(icon(IconName::Check).size_4().text_color(p.accent)))
             .into_any_element()
     }
@@ -792,11 +802,14 @@ impl Companion {
                 .child(self.stat("stat-others", Tab::World, IconName::HandHelping, item_color(&p, 0b001), for_others.len().to_string(), tr("For others, with you"), format!("{} {}", for_others.iter().filter(|w| w.flags & 1 != 0).count(), tr("important ones")), cx)),
         );
 
-        col = col.child(heading(&p, tr("You are waiting for"), Some(waiting.len())));
+        col = col.child(heading(&p, tr("Where your items lie"), Some(waiting.len())));
         if waiting.is_empty() {
             col = col.child(
-                quiet(&p, IconName::Hourglass, tr("You have not asked about anything yet. A hint tells you where one of your items lies.")).child(Button::new("ov-ask").small().label(tr("Ask for a hint")).on_click(cx.listener(|this, _, _, cx| this.go(Tab::Items, cx)))),
+                quiet(&p, IconName::Hourglass, tr("No hint to one of your items yet. A hint tells you where one lies.")).child(Button::new("ov-ask").small().label(tr("Ask for a hint")).on_click(cx.listener(|this, _, _, cx| this.go(Tab::Items, cx)))),
             );
+        }
+        if !waiting.is_empty() {
+            col = col.child(hint_text(&p, tr("The server only tells this through hints. This is what is known so far.")));
         }
         for (i, h) in waiting.iter().enumerate() {
             col = col.child(self.hint_card(("ov-wait", i), h, st, cx));
@@ -811,9 +824,9 @@ impl Companion {
             col = col.child(list);
         }
 
-        col = col.child(heading(&p, tr("Others asked you for"), Some(asked.len())));
+        col = col.child(heading(&p, tr("Others know these lie with you"), Some(asked.len())));
         if asked.is_empty() {
-            col = col.child(quiet(&p, IconName::HandHelping, tr("Nobody is waiting for something specific from you right now.")));
+            col = col.child(quiet(&p, IconName::HandHelping, tr("There is no hint to an item in your world right now.")));
         }
         for (i, h) in asked.iter().enumerate() {
             col = col.child(self.hint_card(("ov-ask-card", i), h, st, cx));
@@ -993,7 +1006,8 @@ impl Companion {
             return col.child(div().pt_3().child(quiet(&p, IconName::Earth, tr("As soon as you are connected, you see here what lies in your world and who it is for.")))).into_any_element();
         }
         let (everything, done) = (self.world_everything, self.world_done);
-        let rows: Vec<&WorldItem> = st.world.iter().filter(|w| (done || !w.checked) && (everything || important(w.flags))).collect();
+        // what someone asked for is listed even if it is small stuff
+        let rows: Vec<&WorldItem> = st.world.iter().filter(|w| (done || !w.checked) && (everything || important(w.flags) || world_order(st, w).0 < 2)).collect();
         // one group per receiver: others first, most important ones on top, own items last
         let mut groups: Vec<(String, String, bool, Vec<&WorldItem>)> = vec![];
         for w in rows {
@@ -1002,8 +1016,12 @@ impl Companion {
                 None => groups.push((w.receiver.clone(), w.receiver_game.clone(), w.mine, vec![w])),
             }
         }
+        for g in groups.iter_mut() {
+            g.3.sort_by_key(|w| world_order(st, w));
+        }
         let weight = |g: &(String, String, bool, Vec<&WorldItem>)| g.3.iter().filter(|w| w.flags & 1 != 0 && !w.checked).count();
-        groups.sort_by(|a, b| a.2.cmp(&b.2).then(weight(b).cmp(&weight(a))).then(b.3.len().cmp(&a.3.len())));
+        let requests = |g: &(String, String, bool, Vec<&WorldItem>)| g.3.iter().filter(|w| world_order(st, w).0 < 2).count();
+        groups.sort_by(|a, b| a.2.cmp(&b.2).then(requests(b).cmp(&requests(a))).then(weight(b).cmp(&weight(a))).then(b.3.len().cmp(&a.3.len())));
 
         let toggle = |id: &'static str, label: &'static str, on: bool| div().h(px(28.)).flex().items_center().gap_2().child(Switch::new(id).checked(on).small()).child(div().text_sm().text_color(p.muted).child(label));
         col = col
@@ -1029,6 +1047,7 @@ impl Companion {
         let mut row_id = 0usize;
         for (gi, (name, game, mine, items)) in groups.iter().enumerate() {
             let important_open = items.iter().filter(|w| w.flags & 1 != 0 && !w.checked).count();
+            let asked_open = items.iter().filter(|w| world_order(st, w).0 < 2).count();
             let all = self.expanded.contains(name);
             let limit = if all { usize::MAX } else { GROUP_ROWS };
             let who = name.clone();
@@ -1046,6 +1065,7 @@ impl Companion {
                     .on_click(cx.listener(move |this, _, _, cx| this.open(Detail::Player(who.clone()), cx)))
                     .child(div().flex_1().min_w_0().child(self.player(name, game, 40.)))
                     .when(*mine, |d| d.child(pill(tr("For you"), p.accent)))
+                    .when(asked_open > 0, |d| d.child(pill(format!("{asked_open} {}", tr("with a hint")), p.warning)))
                     .when(important_open > 0 && !*mine, |d| d.child(pill(format!("{important_open} {}", tr("important")), item_color(&p, 0b001))))
                     .child(div().flex_shrink_0().h(px(22.)).px_2p5().rounded_full().bg(p.surface_active).text_xs().text_color(p.muted).flex().items_center().child(items.len().to_string())),
             );
@@ -1108,7 +1128,7 @@ impl Companion {
             let line = if pl.me {
                 tr("That is you").to_string()
             } else if they_wait > 0 {
-                format!("{} {}", they_wait, tr("asked from you"))
+                format!("{} {}", they_wait, tr("hinted in your world"))
             } else if i_wait > 0 {
                 format!("{} {}", i_wait, tr("of your items lie there"))
             } else if !here.is_empty() {
@@ -1249,6 +1269,9 @@ impl Render for Companion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let st = self.feed.state();
+        if self.art.slots.len() != st.players.len() {
+            self.art.slots = st.players.iter().map(|pl| (pl.name.clone(), pl.slot)).collect();
+        }
         let width = f32::from(window.viewport_size().width);
         let waiting = st.hints.iter().filter(|h| h.for_me && !h.found).count();
         let tab = self.tab;
@@ -1270,7 +1293,7 @@ impl Render for Companion {
                 .child(vbar(&self.page_scroll))
                 .into_any_element()
         };
-        let sheet = self.render_detail(&st, cx);
+        let sheet = self.render_detail(&st, window, cx);
         div()
             .id("companion")
             .size_full()
@@ -1363,7 +1386,7 @@ fn kind_words(flags: i64) -> (&'static str, &'static str) {
 
 impl Companion {
     /// A line in the detail pop-up: a round icon, a small caption and the value below it.
-    fn detail_line(&self, ic: IconName, caption: &'static str, value: impl Into<SharedString>) -> Div {
+    fn detail_line(&self, ic: IconName, caption: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
         let p = self.pal;
         div()
             .flex()
@@ -1376,8 +1399,9 @@ impl Companion {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().h(px(16.)).flex().items_center().text_xs().text_color(p.muted).child(caption))
-                    .child(div().min_h(px(20.)).flex().items_center().text_sm().child(value.into())),
+                    // plain blocks, so a long place name wraps instead of running out of the card
+                    .child(div().text_xs().text_color(p.muted).child(caption.into()))
+                    .child(div().text_sm().child(value.into())),
             )
     }
 
@@ -1430,7 +1454,7 @@ impl Companion {
             .child(div().text_sm().text_color(p.muted).child(words))
     }
 
-    fn render_detail(&mut self, st: &State, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_detail(&mut self, st: &State, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.pal;
         let detail = self.detail.clone()?;
         let mut col = div().flex().flex_col().gap_3();
@@ -1442,17 +1466,17 @@ impl Companion {
                 let flags = got.first().map(|i| i.flags).or(hints.first().map(|h| h.flags)).or(own.first().map(|w| w.flags)).unwrap_or(0);
                 col = col.child(self.detail_item_head(name, flags));
                 if !got.is_empty() {
-                    col = col.child(heading(&p, tr("You got it"), Some(got.len())));
+                    col = col.child(heading(&p, tr("Already received"), Some(got.len())));
                     let mut list = glass(&p).p_3().flex().flex_col().gap_3();
                     for it in got.iter().rev().take(8) {
-                        let from = if it.from == "Archipelago" { tr("From the start").to_string() } else { format!("{} {}", tr("From"), it.from) };
-                        list = list.child(self.detail_line(IconName::Gift, tr("Received"), format!("{from} · {}", it.location)));
+                        let from = if it.from == "Archipelago" { tr("From the start").to_string() } else { format!("{} {}", tr("Found by"), it.from) };
+                        list = list.child(self.detail_line(IconName::Gift, from, it.location.clone()));
                     }
                     col = col.child(list);
                 }
                 let open_hints: Vec<&HintView> = hints.iter().filter(|h| !h.found).collect();
                 if !open_hints.is_empty() || !own.is_empty() {
-                    col = col.child(heading(&p, tr("Where another one lies"), Some(open_hints.len() + own.len())));
+                    col = col.child(heading(&p, tr("Not collected yet"), Some(open_hints.len() + own.len()))).child(hint_text(&p, tr("You get it as soon as that place is collected.")));
                     for (i, h) in open_hints.iter().enumerate() {
                         if h.in_my_world {
                             col = col.child(glass(&p).p_3().child(self.detail_line(IconName::House, tr("In your own world"), h.location.clone())));
@@ -1507,7 +1531,7 @@ impl Companion {
                             if w.checked {
                                 tr("You already collected this. It is on its way or has arrived.")
                             } else if asked {
-                                tr("Someone asked for it. It waits for you to collect it.")
+                                tr("There is a hint for it, so whoever gets it knows it lies here. It waits for you to collect it.")
                             } else {
                                 tr("It waits for you to collect it.")
                             },
@@ -1574,7 +1598,7 @@ impl Companion {
                 let theirs: Vec<HintView> = st.hints.iter().filter(|h| h.for_me && !h.found && h.finding == pl.name && !h.in_my_world).cloned().collect();
                 let asked: Vec<HintView> = st.hints.iter().filter(|h| h.in_my_world && !h.found && h.receiving == pl.name && !h.for_me).cloned().collect();
                 if !asked.is_empty() {
-                    col = col.child(heading(&p, tr("Asked from you"), Some(asked.len())));
+                    col = col.child(heading(&p, tr("Hinted in your world"), Some(asked.len())));
                     for (i, h) in asked.iter().enumerate() {
                         col = col.child(self.hint_card(("d-asked", i), h, st, cx));
                     }
@@ -1587,7 +1611,7 @@ impl Companion {
                 }
                 if !here.is_empty() {
                     let mut sorted = here.clone();
-                    sorted.sort_by_key(|w| (w.flags & 1 == 0, w.flags & 2 == 0));
+                    sorted.sort_by_key(|w| world_order(st, w));
                     col = col.child(heading(&p, if pl.me { tr("In your own world, for you") } else { tr("Waiting in your world") }, Some(here.len())));
                     let mut list = glass(&p).p_1p5().flex().flex_col();
                     for (i, w) in sorted.iter().take(30).enumerate() {
@@ -1602,6 +1626,10 @@ impl Companion {
             }
         }
         let seq = self.detail_seq;
+        // The pop-up is as tall as what it shows, up to what the window has room for; beyond
+        // that its content scrolls. The height is given in pixels because a share of a height
+        // that itself follows the content does not hold the content back.
+        let room = (f32::from(window.viewport_size().height) - 140.).max(160.);
         let title = match &detail {
             Detail::Item(_) => tr("Item"),
             Detail::Place(_) => tr("In your world"),
@@ -1634,7 +1662,6 @@ impl Companion {
                         .relative()
                         .w_full()
                         .max_w(px(540.))
-                        .max_h(relative(0.86))
                         .occlude()
                         .rounded(px(20.))
                         .bg(p.popover)
@@ -1659,10 +1686,8 @@ impl Companion {
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_h_0()
                                 .relative()
-                                .child(div().id("sheet-scroll").size_full().overflow_y_scroll().track_scroll(&self.detail_scroll).child(div().px(px(PAGE)).pb_6().child(col)))
+                                .child(div().id("sheet-scroll").w_full().max_h(px(room)).overflow_y_scroll().track_scroll(&self.detail_scroll).child(div().px(px(PAGE)).pb_6().child(col)))
                                 .child(vbar(&self.detail_scroll)),
                         )
                         .with_animation(("sheet-pop", seq), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).top(px(14. * (1. - t)))),

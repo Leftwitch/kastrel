@@ -25,11 +25,16 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
+mod overlay;
+pub use overlay::OverlayChanged;
+
 const LOG_LINES: usize = 300;
 /// Rows of a group in "My world" before the rest is folded away.
 const GROUP_ROWS: usize = 5;
 const PAGE: f32 = 20.;
 const RADIUS: f32 = 16.;
+/// Height of the window's title bar in gpui-component, which does not export it.
+const TITLE_BAR_HEIGHT: f32 = 34.;
 
 /// What the detail pop-up shows.
 #[derive(Clone, PartialEq)]
@@ -39,6 +44,10 @@ enum Detail {
     /// A place of the own world, by its id.
     Place(i64),
     Player(String),
+    /// Everyone in the room.
+    Players,
+    /// The room's log and chat.
+    Chat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,8 +55,6 @@ enum Tab {
     Overview,
     Items,
     World,
-    Players,
-    Log,
 }
 
 /// Pictures of the multiworld's games: cover art from Thunderstore where it knows the game,
@@ -206,6 +213,14 @@ pub struct Companion {
     detail: Option<Detail>,
     /// Counts openings of the detail pop-up, so each one fades in anew.
     detail_seq: usize,
+    /// Pop-ups to return to with "back".
+    back: Vec<Detail>,
+    /// Chat messages already seen, for the dot on the chat button.
+    chat_seen: usize,
+    /// Set when this companion is the overlay over a game.
+    overlay: Option<overlay::Overlay>,
+    /// Takes the keys of the window (Esc).
+    focus: FocusHandle,
     detail_scroll: ScrollHandle,
 }
 
@@ -413,6 +428,7 @@ impl Companion {
             loop {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.overlay_tick(cx);
                     let r = this.feed.revision();
                     if r != this.seen_revision || this.art.poll() {
                         this.seen_revision = r;
@@ -454,22 +470,66 @@ impl Companion {
             art: Art::new(game_art.image_cache, game_art.ids_file, game_art.covers, game_art.steam_ids),
             detail: None,
             detail_seq: 0,
+            back: vec![],
+            chat_seen: 0,
+            overlay: None,
+            focus: cx.focus_handle(),
             detail_scroll: ScrollHandle::new(),
         }
     }
 
     fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
-        self.seen_lines = 0;
         self.page_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify()
     }
 
+    /// Open a pop-up. One opened from inside another remembers it, so "back" returns there.
     fn open(&mut self, detail: Detail, cx: &mut Context<Self>) {
+        if let Some(previous) = self.detail.take() {
+            if previous != detail {
+                self.back.push(previous);
+            }
+        }
+        if detail == Detail::Chat {
+            // start at the newest line
+            self.seen_lines = 0;
+        }
         self.detail = Some(detail);
         self.detail_seq += 1;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify()
+    }
+
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail = None;
+        self.back.clear();
+        cx.notify()
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        self.detail = self.back.pop();
+        if self.detail == Some(Detail::Chat) {
+            self.seen_lines = 0;
+        }
+        self.detail_seq += 1;
+        self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify()
+    }
+
+    /// Send what is typed in the chat, as Enter does.
+    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.feed.say(text);
+        self.chat.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Chat messages in the log, to tell how many arrived while the chat was closed.
+    fn chat_count(st: &State) -> usize {
+        st.log.iter().filter(|l| l.kind == "Chat" || l.kind == "ServerChat").count()
     }
 
     fn hint_price(st: &State) -> i64 {
@@ -506,6 +566,22 @@ impl Companion {
             })
     }
 
+    /// A small line of a card led by a player's face, where a plain line has an icon.
+    fn fact_face(&mut self, name: &str, text: impl Into<SharedString>) -> Div {
+        let p = self.pal;
+        div().h(px(18.)).flex().items_center().gap_1p5().text_xs().text_color(p.muted).child(self.avatar(name, 16.)).child(div().flex_1().min_w_0().truncate().child(text.into()))
+    }
+
+    /// Up to three faces overlapping, for something several players had a hand in.
+    fn faces(&mut self, names: &[String], size: f32) -> Div {
+        let ring = self.pal.popover;
+        let mut row = div().flex().items_center().flex_shrink_0();
+        for (i, n) in names.iter().take(3).enumerate() {
+            row = row.child(self.avatar(n, size).border_1().border_color(ring).when(i > 0, |d| d.ml(px(-size * 0.35))));
+        }
+        row
+    }
+
     /// Name and game of a player next to their picture, both lines at fixed heights.
     fn player(&mut self, name: &str, game: &str, size: f32) -> Div {
         let p = self.pal;
@@ -528,7 +604,7 @@ impl Companion {
 
     // ------------------------------------------------------------------ top of the window
 
-    fn render_hero(&mut self, st: &State) -> impl IntoElement {
+    fn render_hero(&mut self, st: &State, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let game = st.game.clone();
         let banner = self.art.banner(&game, true);
@@ -550,15 +626,26 @@ impl Companion {
         };
         let slot = self.target.slot.clone();
         let dot_el = div().size(px(8.)).flex_shrink_0().rounded_full().bg(dot);
+        // the room at a glance: a few faces of the others, the ones playing first
+        let players = st.players.clone();
+        let mut others: Vec<&kastrel_core::archipelago::client::PlayerView> = players.iter().filter(|pl| !pl.me).collect();
+        others.sort_by_key(|pl| pl.status == 0);
+        let names: Vec<String> = others.iter().take(3).map(|pl| pl.name.clone()).collect();
+        let faces = self.faces(&names, 22.);
+        // connected, ready or playing; "finished" stays after leaving, so it does not count
+        let online = players.iter().filter(|pl| matches!(pl.status, 5 | 10 | 20)).count();
         div()
             .relative()
             .w_full()
-            .h(px(if problem.is_some() { 196. } else { 168. }))
+            // the window's buttons lie over the top of the picture
+            .h(px(if problem.is_some() { 196. } else { 168. } + TITLE_BAR_HEIGHT))
             .flex_shrink_0()
             .overflow_hidden()
             .bg(linear_gradient(120., linear_color_stop(hsla(hue, 0.55, 0.30, 1.), 0.), linear_color_stop(hsla((hue + 0.12) % 1., 0.5, 0.14, 1.), 1.)))
             .when_some(banner, |d, b| d.child(div().absolute().inset_0().child(img(b).size_full().object_fit(ObjectFit::Cover))))
             .child(div().absolute().inset_0().bg(linear_gradient(180., linear_color_stop(hsla(0., 0., 0., 0.10), 0.), linear_color_stop(hsla(0., 0., 0., 0.82), 1.))))
+            // a little shade at the top, so the window's buttons stand out on any picture
+            .child(div().absolute().top_0().left_0().right_0().h(px(64.)).bg(linear_gradient(180., linear_color_stop(hsla(0., 0., 0., 0.45), 0.), linear_color_stop(hsla(0., 0., 0., 0.), 1.))))
             .child(
                 div()
                     .absolute()
@@ -571,20 +658,54 @@ impl Companion {
                     .flex_col()
                     .gap_3()
                     .child(
+                        // on a narrow window (the overlay) the two bubbles move below the name
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_4()
+                            .gap_x_4()
+                            .gap_y_3()
                             .child(self.avatar(&slot, 64.).border_2().border_color(hsla(0., 0., 1., 0.18)).shadow_lg())
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(150.))
                                     .flex()
                                     .flex_col()
                                     .child(div().h(px(34.)).flex().items_center().text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(hsla(0., 0., 1., 0.98)).child(div().truncate().child(slot.clone())))
                                     .child(div().h(px(20.)).flex().items_center().text_sm().text_color(hsla(0., 0., 1., 0.72)).child(div().truncate().child(if game.is_empty() { self.title.clone() } else { game.clone() }))),
                             )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                            .when(!players.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("hero-players")
+                                        .flex_shrink_0()
+                                        .h(px(30.))
+                                        .pl_1()
+                                        .pr_3()
+                                        .rounded_full()
+                                        .bg(hsla(0., 0., 0., 0.5))
+                                        .border_1()
+                                        .border_color(hsla(0., 0., 1., 0.14))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(hsla(0., 0., 0., 0.7)).border_color(hsla(0., 0., 1., 0.3)))
+                                        .child(faces)
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(hsla(0., 0., 1., 0.92)).child(format!("{} {}", players.len(), tr("Players"))))
+                                        // how many of them are in the room right now
+                                        .child(div().h(px(14.)).w(px(1.)).bg(hsla(0., 0., 1., 0.2)))
+                                        .child(div().flex().items_center().gap_1p5().child(div().size(px(7.)).rounded_full().bg(if online > 0 { p.accent } else { p.dim })).child(div().text_xs().text_color(hsla(0., 0., 1., 0.78)).child(format!("{online} {}", tr("online")))))
+                                        .on_click(cx.listener(|this, _, _, cx| this.open(Detail::Players, cx))),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -605,6 +726,7 @@ impl Companion {
                                         }
                                     })
                                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(hsla(0., 0., 1., 0.92)).child(label)),
+                            ),
                             ),
                     )
                     .when_some(problem, |d, text| d.child(div().text_xs().text_color(hsla(0., 0., 1., 0.78)).child(text))),
@@ -705,7 +827,7 @@ impl Companion {
                     .flex_col()
                     .gap_0p5()
                     .child(div().h(px(22.)).flex().items_center().text_base().font_weight(FontWeight::SEMIBOLD).text_color(item_color(&p, h.flags)).child(div().truncate().child(h.item.clone())))
-                    .child(fact(&p, if own_world { IconName::House } else { IconName::User }, who))
+                    .child(if own_world { fact(&p, IconName::House, who) } else { self.fact_face(&other, who) })
                     .child(fact(&p, IconName::MapPin, place)),
             )
             .when_some(if own_world { None } else { self.game_thumb(&game, 34.) }, |d, t| d.child(t))
@@ -911,7 +1033,19 @@ impl Companion {
         }
         let mut grid = div().grid().grid_cols(2).gap_2();
         for (i, (name, flags, count, from)) in shown.iter().enumerate() {
-            let from_text = if from.iter().all(|f| f == "Archipelago") { tr("From the start").to_string() } else { format!("{} {}", tr("From"), from.iter().filter(|f| *f != "Archipelago").cloned().collect::<Vec<_>>().join(", ")) };
+            // everyone who sent one, once each, in the order they did
+            let mut senders: Vec<String> = vec![];
+            for f in from.iter().filter(|f| *f != "Archipelago") {
+                if !senders.contains(f) {
+                    senders.push(f.clone());
+                }
+            }
+            let from_line = if senders.is_empty() {
+                fact(&p, IconName::Gift, tr("From the start"))
+            } else {
+                let text = format!("{} {}", tr("From"), senders.join(", "));
+                div().h(px(18.)).flex().items_center().gap_1p5().text_xs().text_color(p.muted).child(self.faces(&senders, 16.)).child(div().flex_1().min_w_0().truncate().child(text))
+            };
             let item = (*name).clone();
             grid = grid.child(
                 glass(&p)
@@ -932,7 +1066,7 @@ impl Companion {
                             .flex()
                             .flex_col()
                             .child(div().h(px(20.)).flex().items_center().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(item_color(&p, *flags)).child(div().truncate().child((*name).clone())))
-                            .child(fact(&p, IconName::User, from_text)),
+                            .child(from_line),
                     )
                     .when(*count > 1, |d| d.child(div().flex_shrink_0().h(px(24.)).px_2p5().rounded_full().bg(p.surface_active).text_xs().font_weight(FontWeight::BOLD).flex().items_center().child(format!("×{count}")))),
             );
@@ -953,6 +1087,7 @@ impl Companion {
             for (i, name) in missing.iter().take(120).enumerate() {
                 let own = st.world.iter().find(|w| w.mine && !w.checked && &w.item == *name);
                 let hint = st.hints.iter().find(|h| h.for_me && !h.found && &h.item == *name);
+                let finder = hint.filter(|h| !h.in_my_world).map(|h| h.finding.clone());
                 let where_text: Option<String> = match (hint, own) {
                     (Some(h), _) if !h.in_my_world => Some(format!("{} {} · {}", tr("With"), h.finding, h.location)),
                     (_, Some(w)) => Some(format!("{} · {}", tr("In your own world"), w.location)),
@@ -960,6 +1095,10 @@ impl Companion {
                     _ => None,
                 };
                 let known = where_text.is_some();
+                let where_line = where_text.map(|t| match &finder {
+                    Some(f) => self.fact_face(f, t),
+                    None => div().h(px(16.)).flex().items_center().text_xs().text_color(p.muted).child(div().truncate().child(t)),
+                });
                 let (feed, n2, item) = (self.feed.clone(), (*name).clone(), (*name).clone());
                 list = list.child(
                     div()
@@ -981,7 +1120,7 @@ impl Companion {
                                 .flex()
                                 .flex_col()
                                 .child(div().h(px(20.)).flex().items_center().text_sm().child(div().truncate().child((*name).clone())))
-                                .when_some(where_text, |d, t| d.child(div().h(px(16.)).flex().items_center().text_xs().text_color(p.muted).child(div().truncate().child(t)))),
+                                .when_some(where_line, |d, l| d.child(l)),
                         )
                         .when(!known, |d| d.child(Button::new(("it-hint", i)).small().ghost().icon(IconName::Lightbulb).label(tr("Hint")).disabled(!can_hint).on_click(move |_, _, cx| {
                             cx.stop_propagation();
@@ -1109,10 +1248,10 @@ impl Companion {
     fn render_players(&mut self, st: &State, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = self.pal;
         // Steam's medium picture is 460 by 215: show all of it
-        let banner_h = (((width - 2. * PAGE - 12.) / 2.) * 215. / 460.).round().clamp(60., 180.);
+        let banner_h = (((width - 12.) / 2.) * 215. / 460.).round().clamp(60., 180.);
         let mut players: Vec<_> = st.players.iter().collect();
         players.sort_by_key(|pl| (!pl.me, pl.status == 0));
-        let mut grid = div().pt_3().grid().grid_cols(2).gap_3();
+        let mut grid = div().grid().grid_cols(2).gap_3();
         for (i, pl) in players.into_iter().enumerate() {
             let color = match pl.status {
                 30 => p.accent,
@@ -1183,30 +1322,69 @@ impl Companion {
                     .child(div().px_3().py_3().flex().flex_col().gap_2().child(self.player(&pl.name, &pl.game, 36.)).child(fact(&p, line_icon, line))),
             );
         }
-        div().px(px(PAGE)).pb_6().child(grid).into_any_element()
+        grid.into_any_element()
     }
 
     // ------------------------------------------------------------------ chat and log
 
-    fn render_line(&self, i: usize, l: &LogLine) -> impl IntoElement {
+    fn render_line(&mut self, i: usize, l: &LogLine) -> AnyElement {
         let p = self.pal;
-        let mut text = String::new();
-        let mut highlights = vec![];
-        for part in &l.parts {
-            let start = text.len();
-            text.push_str(&part.text);
-            if let (Some(style), false) = (part_style(&p, &part.kind), part.text.is_empty()) {
-                highlights.push((start..text.len(), style));
-            }
-        }
         let ic = match l.kind.as_str() {
             "Chat" | "ServerChat" => IconName::MessageSquare,
             "ItemSend" | "ItemCheat" => IconName::Gift,
             "Hint" => IconName::Lightbulb,
+            "DeathLink" => IconName::Skull,
             "Join" | "Part" | "TagsChanged" => IconName::User,
             "Goal" | "Release" | "Collect" => IconName::Trophy,
             _ => IconName::Info,
         };
+        // the line as pieces of text, each with its colour and whether it is a player's name;
+        // a chat message names its writer only in plain text ("Name: message")
+        let mut pieces: Vec<(String, Option<HighlightStyle>, bool)> = l.parts.iter().map(|part| (part.text.clone(), part_style(&p, &part.kind), matches!(part.kind, PartKind::Player { .. }))).collect();
+        if !pieces.iter().any(|x| x.2) {
+            let text = l.text();
+            if let Some((name, rest)) = text.split_once(": ").filter(|(name, _)| self.art.slots.contains_key(*name)) {
+                let me = *name == self.target.slot;
+                pieces = vec![(name.to_string(), part_style(&p, &PartKind::Player { me }), true), (format!(": {rest}"), None, false)];
+            }
+        }
+        // words that wrap as a whole; a player's name stays in one piece and gets their face
+        let mut words: Vec<(Vec<(String, Option<HighlightStyle>)>, Option<String>)> = vec![(vec![], None)];
+        for (text, style, player) in pieces {
+            if player {
+                let word = words.last_mut().expect("never empty");
+                if word.1.is_none() && self.art.slots.contains_key(&text) {
+                    word.1 = Some(text.clone());
+                }
+                word.0.push((text, style));
+                continue;
+            }
+            for (n, bit) in text.split(' ').enumerate() {
+                if n > 0 {
+                    words.push((vec![], None));
+                }
+                if !bit.is_empty() {
+                    words.last_mut().expect("never empty").0.push((bit.to_string(), style));
+                }
+            }
+        }
+        let mut flow = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_x(px(4.)).text_sm().line_height(px(22.));
+        for (runs, face) in words.into_iter().filter(|w| !w.0.is_empty()) {
+            let mut text = String::new();
+            let mut highlights = vec![];
+            for (run, style) in runs {
+                let start = text.len();
+                text.push_str(&run);
+                if let Some(style) = style {
+                    highlights.push((start..text.len(), style));
+                }
+            }
+            let mut word = div().h(px(22.)).flex().items_center();
+            if let Some(name) = face {
+                word = word.gap_1().child(self.avatar(&name, 18.));
+            }
+            flow = flow.child(word.child(StyledText::new(text).with_highlights(highlights)));
+        }
         div()
             .id(("ap-line", i))
             .px_3()
@@ -1217,8 +1395,9 @@ impl Companion {
             .gap_3()
             .when(l.mine, |d| d.bg(p.accent_soft))
             .child(div().size(px(22.)).flex_shrink_0().flex().items_center().justify_center().child(icon(ic).size_4().text_color(if l.mine { p.accent } else { p.dim })))
-            .child(div().flex_1().min_w_0().text_sm().line_height(px(22.)).child(StyledText::new(text).with_highlights(highlights)))
+            .child(flow)
             .child(div().flex_shrink_0().h(px(22.)).flex().items_center().text_xs().text_color(p.dim).child(l.time.format("%H:%M").to_string()))
+            .into_any_element()
     }
 
     fn render_log(&mut self, st: &State, cx: &mut Context<Self>) -> AnyElement {
@@ -1235,7 +1414,7 @@ impl Companion {
         let list: AnyElement = if lines.is_empty() {
             div().px(px(PAGE)).pt_3().child(quiet(&p, IconName::MessageSquare, tr("It is quiet. Found items and messages from everyone show up here."))).into_any_element()
         } else {
-            div().px(px(PAGE - 8.)).py_2().flex().flex_col().gap_0p5().children(lines[skip..].iter().enumerate().map(|(i, l)| self.render_line(i, l))).into_any_element()
+            div().px(px(PAGE - 8.)).py_2().flex().flex_col().gap_0p5().children(lines[skip..].iter().enumerate().map(|(i, l)| self.render_line(i, l)).collect::<Vec<_>>()).into_any_element()
         };
         div()
             .size_full()
@@ -1260,75 +1439,161 @@ impl Companion {
                     })),
             )
             .child(div().flex_1().min_h_0().relative().child(div().id("ap-log").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(list)).child(vbar(&self.scroll)))
-            .child(div().px(px(PAGE)).py_3().border_t_1().border_color(p.border).child(Input::new(&self.chat)))
+            .child(
+                div()
+                    .px(px(PAGE))
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.chat)))
+                    .child(Button::new("chat-send").primary().icon(IconName::SendHorizontal).tooltip(tr("Send")).on_click(cx.listener(|this, _, window, cx| this.send_chat(window, cx)))),
+            )
             .into_any_element()
     }
 }
 
 impl Render for Companion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // the overlay's note after the game started is all the window shows then
+        if let Some(hint) = self.render_overlay_hint() {
+            return hint;
+        }
         let p = self.pal;
         let st = self.feed.state();
         if self.art.slots.len() != st.players.len() {
             self.art.slots = st.players.iter().map(|pl| (pl.name.clone(), pl.slot)).collect();
         }
-        let width = f32::from(window.viewport_size().width);
         let waiting = st.hints.iter().filter(|h| h.for_me && !h.found).count();
         let tab = self.tab;
         let body: AnyElement = match tab {
             Tab::Overview => self.render_overview(&st, cx),
             Tab::Items => self.render_items(&st, cx),
             Tab::World => self.render_world(&st, cx),
-            Tab::Players => self.render_players(&st, width, cx),
-            Tab::Log => self.render_log(&st, cx),
         };
-        // every page but the chat scrolls as a whole; a change of page fades and slides in
-        let page: AnyElement = if tab == Tab::Log {
-            div().size_full().child(body).with_animation(("page", tab as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t)).into_any_element()
-        } else {
-            div()
-                .size_full()
-                .relative()
-                .child(div().id(("page-scroll", tab as usize)).size_full().overflow_y_scroll().track_scroll(&self.page_scroll).child(div().child(body).with_animation(("page", tab as usize), Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()), |el, t| el.opacity(t).pt(px(12. * (1. - t))))))
-                .child(vbar(&self.page_scroll))
-                .into_any_element()
-        };
-        let sheet = self.render_detail(&st, window, cx);
-        div()
-            .id("companion")
+        // the page scrolls as a whole; a change of page fades and slides in
+        let page: AnyElement = div()
             .size_full()
+            .relative()
+            .child(div().id(("page-scroll", tab as usize)).size_full().overflow_y_scroll().track_scroll(&self.page_scroll).child(div().pb(px(72.)).child(body).with_animation(("page", tab as usize), Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()), |el, t| el.opacity(t).pt(px(12. * (1. - t))))))
+            .child(vbar(&self.page_scroll))
+            .into_any_element();
+        // while the chat is open, everything in it counts as seen
+        let chats = Self::chat_count(&st);
+        if self.detail == Some(Detail::Chat) {
+            self.chat_seen = chats;
+        }
+        let unread = chats.saturating_sub(self.chat_seen);
+        let chat_button = div()
+            .id("chat-fab")
+            // the button lies over the list: a click is for the button alone
+            .occlude()
+            .absolute()
+            .right(px(PAGE + 8.))
+            .bottom(px(PAGE))
+            .size(px(56.))
+            .rounded_full()
+            .bg(p.accent)
+            .text_color(p.accent_fg)
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .child(icon(IconName::MessageSquare).size_6())
+            .when(unread > 0, |d| {
+                d.child(div().absolute().top(px(-2.)).right(px(-2.)).h(px(20.)).min_w(px(20.)).px_1().rounded_full().bg(p.danger).text_color(hsla(0., 0., 1., 1.)).border_2().border_color(p.content).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(unread.min(99).to_string()))
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.open(Detail::Chat, cx)))
+            .with_animation("chat-fab", Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()), |el, t| el.opacity(t).bottom(px(PAGE - 16. * (1. - t))));
+        let sheet = self.render_detail(&st, window, cx);
+        let overlay = self.overlay.as_ref().map(|o| (o.prefs.opacity, o.prefs.layout == "full", o.prefs.layout == "compact"));
+        // the overlay over the game: the chat gets a column of its own where there is room
+        let width = f32::from(window.viewport_size().width);
+        let side = overlay.is_some_and(|(_, full, compact)| !full && !compact);
+        let chat_column = side && width >= overlay::TWO_COLUMNS;
+        if chat_column && self.overlay.as_ref().is_some_and(|o| o.prefs.chat_open) {
+            self.chat_seen = chats;
+        }
+        let unread = chats.saturating_sub(self.chat_seen);
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(p.window)
+            // the overlay lets a little of the game shine through even at full strength
+            .bg(if overlay.is_some() { p.content.opacity(0.94) } else { p.content })
+            .child(self.render_hero(&st, cx))
+            .child(self.render_progress(&st))
+            .child(
+                glass(&p)
+                    .mx(px(PAGE))
+                    .mt_3()
+                    .p_1()
+                    .flex()
+                    .gap_1()
+                    .child(self.nav_item("nav-ov", Tab::Overview, IconName::LayoutDashboard, tr("Overview"), Some(waiting), cx))
+                    .child(self.nav_item("nav-items", Tab::Items, IconName::Backpack, tr("Items"), None, cx))
+                    .child(self.nav_item("nav-world", Tab::World, IconName::Earth, tr("My world"), None, cx)),
+            )
+            .child(div().flex_1().min_h_0().child(page))
+            .when(!chat_column, |d| d.child(chat_button))
+            .children(sheet);
+        let root = div()
+            .id("companion")
+            .size_full()
+            .relative()
             .text_color(p.text)
             .font_family(".SystemUIFont")
-            .child(TitleBar::new().child(div().flex().items_center().gap_2().pl_1().child(icon(IconName::Globe).size_4().text_color(p.accent)).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(self.title.clone()))))
-            .child(
-                div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                // Esc closes a pop-up first, then puts the overlay away
+                if this.detail.is_some() {
+                    this.close_detail(cx);
+                } else if this.is_overlay() {
+                    this.overlay_key(window, cx);
+                }
+            }));
+        match overlay {
+            None => root
+                .flex()
+                .flex_col()
+                .bg(p.window)
+                .child(content)
+                // only the window's buttons, like the main window: no title, no strip of its own;
+                // the rest of the bar still moves the window
+                .child(div().absolute().top_0().left_0().right_0().flex().flex_col().child(TitleBar::new().w_full().bg(hsla(0., 0., 0., 0.)).border_color(hsla(0., 0., 0., 0.)).text_color(hsla(0., 0., 1., 0.92))))
+                .into_any_element(),
+            Some((opacity, _, _)) if side => {
+                let chat = chat_column.then(|| self.render_overlay_chat(&st, cx));
+                self.render_overlay_side(root, content, chat, unread, opacity, width, cx)
+            }
+            Some((opacity, full, _)) => {
+                let bar = self.render_overlay_bar(cx);
+                let panel = div()
                     .relative()
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
+                    .when(full, |d| d.max_w(px(820.)))
+                    .rounded(px(16.))
+                    .border_1()
+                    .overflow_hidden()
+                    .border_color(p.border)
                     .flex()
                     .flex_col()
-                    .bg(p.content)
-                    .child(self.render_hero(&st))
-                    .child(self.render_progress(&st))
-                    .child(
-                        glass(&p)
-                            .mx(px(PAGE))
-                            .mt_3()
-                            .p_1()
-                            .flex()
-                            .gap_1()
-                            .child(self.nav_item("nav-ov", Tab::Overview, IconName::LayoutDashboard, tr("Overview"), Some(waiting), cx))
-                            .child(self.nav_item("nav-items", Tab::Items, IconName::Backpack, tr("Items"), None, cx))
-                            .child(self.nav_item("nav-world", Tab::World, IconName::Earth, tr("My world"), None, cx))
-                            .child(self.nav_item("nav-players", Tab::Players, IconName::Users, tr("Players"), None, cx))
-                            .child(self.nav_item("nav-log", Tab::Log, IconName::MessageSquare, tr("Chat"), None, cx)),
-                    )
-                    .child(div().flex_1().min_h_0().child(page))
-                    .children(sheet),
-            )
+                    .child(content)
+                    .children(bar);
+                let travel = f32::from(window.viewport_size().width);
+                let panel = self.overlay_slide(panel, opacity, if full { 120. } else { travel });
+                root.when(full, |d| d.bg(hsla(0., 0., 0., 0.45)).flex().justify_center().p(px(48.))).child(panel).into_any_element()
+            }
+        }
     }
 }
 
@@ -1337,8 +1602,13 @@ impl Render for Companion {
 #[cfg(debug_assertions)]
 pub fn preview(args: &[String]) {
     use kastrel_core::paths::Paths;
+    // `--overlay` anywhere: open it as the overlay, called up with the overlay key
+    let as_overlay = args.iter().any(|a| a == "--overlay" || a == "--hint");
+    // `--hint`: start with the note that names the key, over the window in front
+    let with_hint = args.iter().any(|a| a == "--hint");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--overlay" && *a != "--hint").cloned().collect();
     if args.len() < 3 {
-        eprintln!("usage: --companion-preview <host> <port> <slot> [password]");
+        eprintln!("usage: --companion-preview <host> <port> <slot> [password] [--overlay]");
         return;
     }
     let target = Target { host: args[0].clone(), port: args[1].parse().unwrap_or(0), slot: args[2].clone(), password: args.get(3).cloned().unwrap_or_default() };
@@ -1350,9 +1620,56 @@ pub fn preview(args: &[String]) {
     let eco = kastrel_core::ecosystem::load_cached(&paths.ecosystem_cache());
     let pal = Palette::new(settings.dark_theme, &settings.accent, settings.transparency);
     let (transparent, dark) = (settings.transparency, settings.dark_theme);
+    let prefs = settings.overlay.clone();
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         crate::theme::apply(&pal, cx);
+        if as_overlay {
+            let cache = paths.archipelago_packages();
+            let game_art = GameArt::from(&eco, &paths);
+            let title = format!("{} · Overlay", target.slot);
+            let key = prefs.hotkey.clone();
+            let (handle, view) = gpui_kit::open_window(overlay_options(cx), cx, move |window, cx| cx.new(|cx| Companion::new(target, cache, None, pal, title, game_art, window, cx).into_overlay(prefs, None)))
+                .expect("failed to open window");
+            overlay_window_opened(handle, cx);
+            // DeathLink notes, as Kastrel shows them
+            let deaths = view.read(cx).feed.clone();
+            cx.spawn(async move |cx| {
+                let (mut seen, mut note) = (deaths.deaths().0, None);
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                    let (total, latest) = deaths.deaths();
+                    if total > seen {
+                        seen = total;
+                        if let Some(d) = latest {
+                            let front = crate::platform_win::foreground().filter(|f| crate::platform_win::pid_of(*f) != std::process::id());
+                            let previous = note.take();
+                            note = cx.update(|cx| crate::death_note::show(d, pal, front, previous, cx));
+                        }
+                    }
+                }
+            })
+            .detach();
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| match crate::platform_win::foreground().filter(|_| with_hint) {
+                    Some(front) => v.overlay_hint(front, window, cx),
+                    None => v.overlay_hotkey(None, window, cx),
+                })
+            });
+            match crate::platform_win::Hotkey::register(&key) {
+                Ok(hotkey) => {
+                    cx.spawn(async move |cx| loop {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        while hotkey.presses.try_recv().is_ok() {
+                            let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.overlay_hotkey(None, window, cx)));
+                        }
+                    })
+                    .detach();
+                }
+                Err(e) => eprintln!("{e}"),
+            }
+            return;
+        }
         let mut opts = TitleBar::window_options();
         opts.window_background = WindowBackgroundAppearance::MicaBackdrop;
         if let Some(t) = opts.titlebar.as_mut() {
@@ -1368,6 +1685,41 @@ pub fn preview(args: &[String]) {
         })
         .expect("failed to open window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+    });
+}
+
+/// The overlay's window: above everything, no frame, no taskbar button, see-through where
+/// nothing is drawn. It opens hidden; [`Companion::overlay_key`] brings it up.
+pub fn overlay_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
+        titlebar: None,
+        show: false,
+        focus: false,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        // it is mostly in view while the game has the keyboard: keep its frames smooth then
+        inactive_frame_interval: None,
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(460.), px(760.)), cx))),
+        ..Default::default()
+    }
+}
+
+/// Call once the overlay's window is open. The component library paints the theme's
+/// background on every window's root; the overlay's root has to stay see-through, or that
+/// background shows wherever the panel is not (around the start note, while sliding).
+pub fn overlay_window_opened(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, cx| {
+        if let Some(h) = crate::platform_win::hwnd(window) {
+            crate::platform_win::no_frame(h);
+        }
+        gpui_kit::base::Root::update(window, cx, |root, _, cx| {
+            let style = std::mem::take(root.style());
+            *root.style() = style.bg(hsla(0., 0., 0., 0.));
+            cx.notify();
+        })
     });
 }
 
@@ -1403,6 +1755,17 @@ impl Companion {
                     .child(div().text_xs().text_color(p.muted).child(caption.into()))
                     .child(div().text_sm().child(value.into())),
             )
+    }
+
+    /// Like [`Self::detail_line`], led by a player's face.
+    fn detail_line_face(&mut self, name: &str, caption: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
+        let p = self.pal;
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(self.avatar(name, 38.))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_xs().text_color(p.muted).child(caption.into())).child(div().text_sm().child(value.into())))
     }
 
     /// A player as a tappable row with the picture of their game.
@@ -1470,7 +1833,8 @@ impl Companion {
                     let mut list = glass(&p).p_3().flex().flex_col().gap_3();
                     for it in got.iter().rev().take(8) {
                         let from = if it.from == "Archipelago" { tr("From the start").to_string() } else { format!("{} {}", tr("Found by"), it.from) };
-                        list = list.child(self.detail_line(IconName::Gift, from, it.location.clone()));
+                        let line = if it.from == "Archipelago" { self.detail_line(IconName::Gift, from, it.location.clone()) } else { self.detail_line_face(&it.from, from, it.location.clone()) };
+                        list = list.child(line);
                     }
                     col = col.child(list);
                 }
@@ -1499,8 +1863,8 @@ impl Companion {
                             .gap_3()
                             .child(Button::new("d-hint").primary().icon(IconName::Lightbulb).label(tr("Ask for a hint")).disabled(!can_hint).on_click(cx.listener(move |this, _, _, cx| {
                                 feed.say(format!("!hint {item}"));
-                                this.detail = None;
-                                this.go(Tab::Log, cx)
+                                // the server answers in the chat
+                                this.open(Detail::Chat, cx)
                             })))
                             .child(div().flex_1().min_w_0().text_xs().text_color(p.muted).child(if price > 0 { format!("{} {} {}, {} {}", tr("Costs"), price, tr("points"), tr("you have"), st.hint_points) } else { tr("They are free here").to_string() })),
                     );
@@ -1624,6 +1988,11 @@ impl Companion {
                     col = col.child(quiet(&p, IconName::CircleCheckBig, tr("Nothing open between you")));
                 }
             }
+            Detail::Players => {
+                let inner = (f32::from(window.viewport_size().width) - 40.).min(540.) - 2. * PAGE;
+                col = col.child(self.render_players(st, inner, cx));
+            }
+            Detail::Chat => {}
         }
         let seq = self.detail_seq;
         // The pop-up is as tall as what it shows, up to what the window has room for; beyond
@@ -1634,7 +2003,20 @@ impl Companion {
             Detail::Item(_) => tr("Item"),
             Detail::Place(_) => tr("In your world"),
             Detail::Player(_) => tr("Player"),
+            Detail::Players => tr("Players"),
+            Detail::Chat => tr("Chat"),
         };
+        // the chat keeps its own layout: a list that sticks to the newest line, and the input
+        let content: AnyElement = if detail == Detail::Chat {
+            div().h(px(room)).child(self.render_log(st, cx)).into_any_element()
+        } else {
+            div()
+                .relative()
+                .child(div().id("sheet-scroll").w_full().max_h(px(room)).overflow_y_scroll().track_scroll(&self.detail_scroll).child(div().px(px(PAGE)).pb_6().child(col)))
+                .child(vbar(&self.detail_scroll))
+                .into_any_element()
+        };
+        let can_go_back = !self.back.is_empty();
         Some(
             div()
                 .absolute()
@@ -1650,10 +2032,7 @@ impl Companion {
                         .inset_0()
                         .occlude()
                         .bg(hsla(0., 0., 0., 0.6))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.detail = None;
-                            cx.notify()
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))
                         .with_animation(("sheet-fade", seq), Animation::new(Duration::from_millis(180)), |el, t| el.opacity(t)),
                 )
                 .child(
@@ -1674,22 +2053,16 @@ impl Companion {
                             div()
                                 .h(px(52.))
                                 .flex_shrink_0()
-                                .pl(px(PAGE))
+                                .pl(px(if can_go_back { 10. } else { PAGE }))
                                 .pr_3()
                                 .flex()
                                 .items_center()
+                                .gap_1()
+                                .when(can_go_back, |d| d.child(Button::new("sheet-back").ghost().small().icon(IconName::ArrowLeft).on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))))
                                 .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(title))
-                                .child(Button::new("sheet-close").ghost().small().icon(IconName::X).on_click(cx.listener(|this, _, _, cx| {
-                                    this.detail = None;
-                                    cx.notify()
-                                }))),
+                                .child(Button::new("sheet-close").ghost().small().icon(IconName::X).on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))),
                         )
-                        .child(
-                            div()
-                                .relative()
-                                .child(div().id("sheet-scroll").w_full().max_h(px(room)).overflow_y_scroll().track_scroll(&self.detail_scroll).child(div().px(px(PAGE)).pb_6().child(col)))
-                                .child(vbar(&self.detail_scroll)),
-                        )
+                        .child(content)
                         .with_animation(("sheet-pop", seq), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).top(px(14. * (1. - t)))),
                 )
                 .into_any_element(),

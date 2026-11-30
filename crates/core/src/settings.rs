@@ -46,6 +46,42 @@ pub struct GlobalSettings {
     pub last_update_check: i64,
     /// Release tag the user chose to skip.
     pub skipped_update: String,
+    /// The Archipelago overlay over a running game.
+    pub overlay: OverlaySettings,
+    /// A note in the corner of the game when someone dies with DeathLink.
+    pub deathlink_notes: bool,
+    /// How the Archipelago companion shows up while playing ("overlay", "window", "off");
+    /// a game can choose differently in its own settings.
+    pub companion_form: String,
+}
+
+/// The Archipelago overlay: a see-through companion over the game, called up by a key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OverlaySettings {
+    /// Key combination such as "Shift+F2".
+    pub hotkey: String,
+    /// How solid it is, from 0.3 (mostly see-through) to 1.
+    pub opacity: f32,
+    /// Stays in view over the game after the key is pressed again, letting clicks through.
+    pub pinned: bool,
+    /// "side" (columns at the right of the game's window) or "full" (over the whole game).
+    /// "compact" (a small panel) is still understood, but not offered any more.
+    pub layout: String,
+    /// Place: distance from the right and the top edge of the game's window, in layout
+    /// pixels. The side bar only uses the first.
+    pub right: i32,
+    pub top: i32,
+    /// The chat column next to the companion is open.
+    pub chat_open: bool,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        // Shift+F2 is taken by none of Steam (Shift+Tab), Discord (Shift+`), NVIDIA (Alt+Z,
+        // Alt+F1, Alt+F2) or the Xbox Game Bar (Win+G)
+        Self { hotkey: "Shift+F2".into(), opacity: 0.92, pinned: false, layout: "side".into(), right: 0, top: 0, chat_open: true }
+    }
 }
 
 impl Default for GlobalSettings {
@@ -79,6 +115,9 @@ impl Default for GlobalSettings {
             check_updates: true,
             last_update_check: 0,
             skipped_update: String::new(),
+            overlay: OverlaySettings::default(),
+            deathlink_notes: true,
+            companion_form: "overlay".into(),
         }
     }
 }
@@ -123,6 +162,10 @@ pub struct GameSettings {
     pub linked_files: Vec<String>,
     pub launch_type: String,
     pub last_selected_platform: Option<String>,
+    // ---- Kastrel extras: Archipelago settings that differ from the app's (None: as the app)
+    pub companion_form: Option<String>,
+    pub overlay_hotkey: Option<String>,
+    pub deathlink_notes: Option<bool>,
 }
 
 impl Default for GameSettings {
@@ -137,6 +180,9 @@ impl Default for GameSettings {
             linked_files: vec![],
             launch_type: "Auto".into(),
             last_selected_platform: None,
+            companion_form: None,
+            overlay_hotkey: None,
+            deathlink_notes: None,
         }
     }
 }

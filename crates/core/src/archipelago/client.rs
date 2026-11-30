@@ -348,6 +348,17 @@ pub struct WorldItem {
     pub checked: bool,
 }
 
+/// Someone in the room died with DeathLink on, which takes everyone with DeathLink along.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Death {
+    /// The slot name of who died, as their client sent it.
+    pub source: String,
+    /// What killed them, if their game says so.
+    pub cause: String,
+    /// It was the own slot.
+    pub me: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     pub status: Status,
@@ -371,11 +382,14 @@ pub struct State {
     pub world: Vec<WorldItem>,
     /// All item names the own game knows. Not all of them have to be part of this multiworld.
     pub item_names: Vec<String>,
+    /// The latest DeathLink deaths, newest last, and how many there were in all.
+    pub deaths: Vec<Death>,
+    pub deaths_total: usize,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { status: Status::Connecting, seed: String::new(), slot: 0, team: 0, players: vec![], log: VecDeque::new(), items: vec![], hints: vec![], checked: 0, locations: 0, hint_points: 0, hint_cost: 0, through_game: false, game: String::new(), world: vec![], item_names: vec![] }
+        Self { status: Status::Connecting, seed: String::new(), slot: 0, team: 0, players: vec![], log: VecDeque::new(), items: vec![], hints: vec![], checked: 0, locations: 0, hint_points: 0, hint_cost: 0, through_game: false, game: String::new(), world: vec![], item_names: vec![], deaths: vec![], deaths_total: 0 }
     }
 }
 
@@ -523,6 +537,11 @@ impl Feed {
         f(&self.shared.state.lock().unwrap())
     }
 
+    /// How many DeathLink deaths there were, and the latest; cheap to ask often.
+    pub fn deaths(&self) -> (usize, Option<Death>) {
+        self.with_state(|s| (s.deaths_total, s.deaths.last().cloned()))
+    }
+
     /// Send a chat line or a `!command` (for example `!hint Item Name`).
     pub fn say(&self, text: impl Into<String>) {
         let _ = self.cmd.send(Cmd::Say(text.into()));
@@ -546,6 +565,8 @@ pub(crate) struct Tracker {
     status_prefix: String,
     seed: String,
     hint_cost: i64,
+    /// The last DeathLink death seen (time, source), to drop it when it comes again.
+    last_death: Option<(f64, String)>,
     /// Ids of all locations of the own world.
     locations: Vec<i64>,
     /// Those of them that have been checked.
@@ -554,7 +575,7 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     pub(crate) fn new(shared: Arc<Shared>, cache_dir: PathBuf) -> Self {
-        Self { shared, cache_dir, names: Names::default(), me: 0, team: 0, hints_key: String::new(), status_prefix: String::new(), seed: String::new(), hint_cost: 0, locations: vec![], checked_ids: Default::default() }
+        Self { shared, cache_dir, names: Names::default(), me: 0, team: 0, hints_key: String::new(), status_prefix: String::new(), seed: String::new(), hint_cost: 0, last_death: None, locations: vec![], checked_ids: Default::default() }
     }
 
     /// The server's greeting. Loads the id to name tables that are cached under their checksum
@@ -697,6 +718,40 @@ impl Tracker {
                 let mine = n("/receiving") == Some(me) || n("/item/player") == Some(me) || (n("/slot") == Some(me) && kind == "Chat");
                 let line = LogLine { time: chrono::Local::now(), kind, parts: self.names.parts(p.get("data").unwrap_or(&Value::Null)), mine };
                 self.shared.update(|s| {
+                    s.log.push_back(line);
+                    while s.log.len() > MAX_LOG {
+                        s.log.pop_front();
+                    }
+                });
+            }
+            // DeathLink: someone died. The server only sends this to connections that take part,
+            // that is the game's own connection when DeathLink is on in its mod.
+            "Bounced" if p.get("tags").and_then(|t| t.as_array()).is_some_and(|t| t.iter().any(|x| x.as_str() == Some("DeathLink"))) => {
+                let data = p.get("data").cloned().unwrap_or(Value::Null);
+                let text = |k: &str| data.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let (source, cause) = (text("source"), text("cause"));
+                if source.is_empty() {
+                    return;
+                }
+                let time = data.get("time").and_then(|t| t.as_f64()).unwrap_or(0.);
+                // the same death can arrive twice (a client that sent it gets it back)
+                if self.last_death.as_ref().is_some_and(|(t, s)| *t == time && *s == source) {
+                    return;
+                }
+                self.last_death = Some((time, source.clone()));
+                let me_name = self.names.player(me);
+                let death = Death { me: source == me_name, source: source.clone(), cause: cause.clone() };
+                let parts = vec![
+                    Part { text: source, kind: PartKind::Player { me: death.me } },
+                    Part { text: if cause.is_empty() { " died (DeathLink)".into() } else { format!(": {cause} (DeathLink)") }, kind: PartKind::Text },
+                ];
+                let line = LogLine { time: chrono::Local::now(), kind: "DeathLink".into(), parts, mine: death.me };
+                self.shared.update(|s| {
+                    s.deaths.push(death);
+                    if s.deaths.len() > 20 {
+                        s.deaths.remove(0);
+                    }
+                    s.deaths_total += 1;
                     s.log.push_back(line);
                     while s.log.len() > MAX_LOG {
                         s.log.pop_front();

@@ -50,7 +50,9 @@ The bridge is a single .NET 3.5 plugin without references to any game. After cha
 
 `cargo run -p kastrel-core --example ap_probe -- <host> <port> [slot] [password] [--watch]` looks at a room from the command line, and `--example ap_proxy -- <host> <port> <slot> [password] [local port]` runs the proxy on its own. Pointing `ap_probe` at the proxy tests the whole path without a game.
 
-The companion window lives in `crates/app/src/companion.rs`. A debug build opens it alone, without the main window and next to a running Kastrel: `cargo run -p kastrel -- --companion-preview <host> <port> <slot> [password]`. Where its pictures come from is in `crates/core/src/archipelago/art.rs`.
+The overlay (`crates/app/src/companion/overlay.rs`) is the same companion in a topmost, frameless, see-through window. It is not injected into the game: `platform_win.rs` registers the key with `RegisterHotKey` and follows the game's window with `SetWinEventHook` (moved, in front, closed), the way Discord's out-of-process overlay does. Add `--overlay` to the preview command below to try it over any window.
+
+The companion window lives in `crates/app/src/companion.rs`. A debug build opens it alone, without the main window and next to a running Kastrel: `cargo run -p kastrel -- --companion-preview <host> <port> <slot> [password] [--overlay]`. Where its pictures come from is in `crates/core/src/archipelago/art.rs`.
 
 ## Layout
 - `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser, self-update, Archipelago client and recipes).

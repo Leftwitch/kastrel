@@ -135,6 +135,7 @@ impl Workspace {
         let ws = cx.entity();
         let profiles = self.profiles.clone();
         let counts = self.profile_counts.clone();
+        let playtimes = self.playtimes.clone();
         let cur = self.profile.clone();
         let n = self.mods.len();
         let metas = self.metas.clone();
@@ -166,7 +167,9 @@ impl Workspace {
                     let meta = metas.get(pr).cloned().unwrap_or_default();
                     let logo = kastrel_core::profile::icon_path(&profiles_dir.join(pr), &meta).and_then(|p| crate::profile_images::thumbnail(&p, 40, &thumbs));
                     let emoji = meta.emoji.clone();
-                    let (label, count) = (pr.clone(), plural(c, "mod"));
+                    let played = playtimes.get(pr).copied().unwrap_or(0);
+                    let count = if played > 0 { format!("{} · {}", plural(c, "mod"), played_text(played)) } else { plural(c, "mod") };
+                    let label = pr.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
                             div()
@@ -297,6 +300,7 @@ impl Workspace {
         let n_online = self.packages().map(|l| l.len()).unwrap_or(0);
         let outdated = self.packages().map(|l| self.mods.iter().filter(|m| kastrel_core::deps::is_outdated(m, &l).is_some()).count()).unwrap_or(0);
         let platform = kastrel_core::ecosystem::platform_label(&self.platform).to_string();
+        let played = self.playtimes.get(&self.profile).copied().unwrap_or(0);
         let moving = self.moving;
         let (ap_on, ap_ready) = (self.ap.enabled, self.ap.enabled && self.ap.is_complete());
         // avatar = exactly title line + gap + profile row, so top and bottom line up
@@ -395,7 +399,9 @@ impl Workspace {
                                                         .items_center()
                                                         .gap_2()
                                                         .child(hero_pill(platform.clone(), p.text))
-                                                        .child(hero_pill(g.package_loader.clone(), p.text)),
+                                                        .child(hero_pill(g.package_loader.clone(), p.text))
+                                                        // time played with this profile
+                                                        .when(played > 0, |d| d.child(hero_pill(played_text(played), p.text))),
                                                 )
                                             }),
                                     ),

@@ -2,6 +2,7 @@
 
 mod archipelago;
 mod companion;
+mod death_note;
 mod dialogs;
 mod i18n;
 mod images;

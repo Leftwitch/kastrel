@@ -144,6 +144,19 @@ pub fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
+/// Time played, short: "45 min", "3 h 20 min" ("45 Min.", "3 Std. 20 Min.").
+pub fn played_text(seconds: u64) -> String {
+    let de = crate::i18n::locale() == "de";
+    let (h, m) = (seconds / 3600, seconds % 3600 / 60);
+    let (hu, mu) = if de { ("Std.", "Min.") } else { ("h", "min") };
+    match (h, m) {
+        (0, 0) => if de { "unter 1 Min.".into() } else { "under 1 min".into() },
+        (0, m) => format!("{m} {mu}"),
+        (h, 0) => format!("{h} {hu}"),
+        (h, m) => format!("{h} {hu} {m} {mu}"),
+    }
+}
+
 /// Messages from background threads to the UI.
 pub enum Msg {
     PackagesLoaded { sid: String, list: Arc<PackageList> },

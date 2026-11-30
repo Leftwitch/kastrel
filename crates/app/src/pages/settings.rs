@@ -24,11 +24,14 @@ pub enum Category {
     Mods,
     Data,
     Behaviour,
+    Archipelago,
+    /// The Archipelago settings of one game, on that game's settings page.
+    GameArchipelago,
     Debugging,
 }
 
 impl Category {
-    const ALL: [Category; 8] = [Category::All, Category::Game, Category::Profile, Category::Mods, Category::Appearance, Category::Behaviour, Category::Data, Category::Debugging];
+    const ALL: [Category; 9] = [Category::All, Category::Game, Category::Profile, Category::Mods, Category::Appearance, Category::Behaviour, Category::Archipelago, Category::Data, Category::Debugging];
     fn label(&self) -> &'static str {
         match self {
             Category::All => tr("All"),
@@ -38,6 +41,7 @@ impl Category {
             Category::Mods => tr("Mods & cache"),
             Category::Data => tr("Data & folders"),
             Category::Behaviour => tr("Behaviour"),
+            Category::Archipelago | Category::GameArchipelago => tr("Archipelago"),
             Category::Debugging => tr("Debugging"),
         }
     }
@@ -50,6 +54,7 @@ impl Category {
             Category::Mods => IconName::Package,
             Category::Data => IconName::HardDrive,
             Category::Behaviour => IconName::SlidersHorizontal,
+            Category::Archipelago | Category::GameArchipelago => IconName::Globe,
             Category::Debugging => IconName::Wrench,
         }
     }
@@ -83,6 +88,184 @@ struct Entry {
     title: String,
     desc: String,
     control: AnyElement,
+}
+
+/// Buttons side by side of which one is chosen.
+fn segments(id: &'static str, p: &crate::theme::Palette, items: Vec<(String, bool, Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)>, cx: &mut Context<Workspace>) -> Div {
+    let mut row = div().flex().flex_wrap().items_center().gap_1().p_0p5().rounded(px(8.)).bg(p.surface);
+    for (i, (label, on, pick)) in items.into_iter().enumerate() {
+        row = row.child(Button::new((id, i)).small().when(on, |b| b.primary()).when(!on, |b| b.ghost()).label(label).on_click(cx.listener(move |this, _, _, cx| {
+            pick(this, cx);
+            cx.notify()
+        })));
+    }
+    row
+}
+
+impl Workspace {
+    /// The Archipelago settings: app-wide defaults in the app's settings, and the current
+    /// game's own choices (or "as the app") on the game's settings page.
+    fn archipelago_entries(&mut self, cx: &mut Context<Self>) -> Vec<Entry> {
+        use crate::archipelago::KeyScope;
+        use kastrel_core::archipelago::CompanionForm;
+        let p = self.pal;
+        let mut v = vec![];
+        let form_name = |f: CompanionForm| match f {
+            CompanionForm::Overlay => tr("Overlay"),
+            CompanionForm::Window => tr("Window"),
+            CompanionForm::Off => tr("Off"),
+        };
+        let forms = [CompanionForm::Overlay, CompanionForm::Window, CompanionForm::Off];
+        // ---- app-wide
+        let app_form = CompanionForm::from_name(&self.settings.companion_form);
+        v.push(Entry {
+            cat: Category::Archipelago,
+            title: tr("Companion while playing").into(),
+            desc: tr("How the Archipelago companion shows up while you play: as an overlay over the game, called up with the key below, as a window of its own that opens with the game, or not by itself. A game can choose differently in its own settings.").into(),
+            control: segments("ap-form", &p, forms.iter().map(|f| {
+                let f = *f;
+                (form_name(f).to_string(), app_form == f, Box::new(move |this: &mut Workspace, _: &mut Context<Workspace>| {
+                    this.settings.companion_form = f.name().into();
+                    this.save_settings();
+                    this.register_overlay_key();
+                }) as Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)
+            }).collect(), cx).into_any_element(),
+        });
+        let app_key = self.settings.overlay.hotkey.clone();
+        v.push(Entry {
+            cat: Category::Archipelago,
+            title: tr("Overlay key").into(),
+            desc: match (&self.overlay_key_error, self.overlay_key_recording) {
+                (Some(e), _) => e.clone(),
+                _ => tr("Shows and hides the overlay over a running game. Click the key and press another combination to change it. Works when the game runs in a window or borderless fullscreen, not in exclusive fullscreen.").into(),
+            },
+            control: self.key_recorder(KeyScope::App, app_key, cx).into_any_element(),
+        });
+        v.push(Entry {
+            cat: Category::Archipelago,
+            title: tr("DeathLink notes").into(),
+            desc: tr("When someone in the Archipelago room dies with DeathLink, a short note shows who it was, in the bottom left corner of the game. It needs DeathLink to be on in your game.").into(),
+            control: Switch::new("deathlink-sw").checked(self.settings.deathlink_notes).on_click(cx.listener(|this, c: &bool, _, cx| {
+                this.settings.deathlink_notes = *c;
+                this.save_settings();
+                cx.notify()
+            })).into_any_element(),
+        });
+        // ---- the current game, where it has Archipelago support
+        if self.game.is_none() || self.ap_recipe().is_none() {
+            return v;
+        }
+        let like_app = |what: &str| format!("{} ({what})", tr("As the app"));
+        let game_form = self.game_settings.companion_form.as_deref().map(CompanionForm::from_name);
+        let mut items: Vec<(String, bool, Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)> = vec![(like_app(form_name(app_form)), game_form.is_none(), Box::new(|this: &mut Workspace, _: &mut Context<Workspace>| {
+            this.game_settings.companion_form = None;
+            this.save_game_settings();
+            this.register_overlay_key();
+        }))];
+        for f in forms {
+            items.push((form_name(f).to_string(), game_form == Some(f), Box::new(move |this: &mut Workspace, _: &mut Context<Workspace>| {
+                this.game_settings.companion_form = Some(f.name().into());
+                this.save_game_settings();
+                this.register_overlay_key();
+            })));
+        }
+        v.push(Entry {
+            cat: Category::GameArchipelago,
+            title: tr("Archipelago companion while playing").into(),
+            desc: tr("For this game only. \"As the app\" follows the app's Archipelago settings.").into(),
+            control: segments("ap-game-form", &p, items, cx).into_any_element(),
+        });
+        let own_key = self.game_settings.overlay_hotkey.clone();
+        let shown_key = self.overlay_hotkey();
+        v.push(Entry {
+            cat: Category::GameArchipelago,
+            title: tr("Overlay key").into(),
+            desc: match (&self.overlay_key_error, &own_key) {
+                (Some(e), _) => e.clone(),
+                (None, Some(_)) => tr("A key of its own for this game.").into(),
+                (None, None) => tr("The app's key. Click it and press another combination to give this game a key of its own.").into(),
+            },
+            control: div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(self.key_recorder(KeyScope::Game, shown_key, cx))
+                .when(own_key.is_some(), |d| {
+                    d.child(Button::new("ap-game-key-reset").small().ghost().label(tr("Use the app's key")).on_click(cx.listener(|this, _, _, cx| {
+                        this.game_settings.overlay_hotkey = None;
+                        this.save_game_settings();
+                        this.overlay_key_changed(cx);
+                    })))
+                })
+                .into_any_element(),
+        });
+        let game_notes = self.game_settings.deathlink_notes;
+        let on_off = |b: bool| if b { tr("On") } else { tr("Off") };
+        let mut items: Vec<(String, bool, Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)> = vec![(like_app(on_off(self.settings.deathlink_notes)), game_notes.is_none(), Box::new(|this: &mut Workspace, _: &mut Context<Workspace>| {
+            this.game_settings.deathlink_notes = None;
+            this.save_game_settings();
+        }))];
+        for b in [true, false] {
+            items.push((on_off(b).to_string(), game_notes == Some(b), Box::new(move |this: &mut Workspace, _: &mut Context<Workspace>| {
+                this.game_settings.deathlink_notes = Some(b);
+                this.save_game_settings();
+            })));
+        }
+        v.push(Entry {
+            cat: Category::GameArchipelago,
+            title: tr("DeathLink notes").into(),
+            desc: tr("For this game only. \"As the app\" follows the app's Archipelago settings.").into(),
+            control: segments("ap-game-notes", &p, items, cx).into_any_element(),
+        });
+        v
+    }
+
+    /// A key combination to click and then press anew; Esc keeps the old one.
+    fn key_recorder(&self, scope: crate::archipelago::KeyScope, current: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.pal;
+        let recording = self.overlay_key_recording == Some(scope);
+        let focus = if scope == crate::archipelago::KeyScope::App { &self.overlay_key_focus } else { &self.game_key_focus };
+        div()
+            .id(if scope == crate::archipelago::KeyScope::App { "ovl-key" } else { "ovl-game-key" })
+            .track_focus(focus)
+            .h(px(30.))
+            .min_w(px(150.))
+            .px_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if recording { p.accent } else { p.border })
+            .bg(if recording { p.accent_soft } else { p.surface })
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.border_color(p.accent))
+            .child(icon(IconName::Keyboard).size_4().text_color(if recording { p.accent } else { p.muted }))
+            .child(if recording { tr("Press the keys…").to_string() } else { current })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.overlay_key_error = None;
+                if this.overlay_key_recording == Some(scope) {
+                    this.overlay_key_recording = None;
+                    this.register_overlay_key();
+                } else {
+                    this.overlay_key_recording = Some(scope);
+                    // or pressing the current combination would call up the overlay
+                    this.overlay_key = None;
+                    let focus = if scope == crate::archipelago::KeyScope::App { this.overlay_key_focus.clone() } else { this.game_key_focus.clone() };
+                    window.focus(&focus, cx);
+                }
+                cx.notify()
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.overlay_key_recording.is_some() {
+                    cx.stop_propagation();
+                    this.overlay_key_typed(&ev.keystroke, cx);
+                }
+            }))
+    }
 }
 
 impl Workspace {
@@ -632,6 +815,7 @@ impl Workspace {
                 cx.notify()
             })).into_any_element(),
         });
+        v.extend(self.archipelago_entries(cx));
         let registered = self.proto_registered;
         v.push(Entry {
             cat: Category::Behaviour,
@@ -835,7 +1019,7 @@ impl Workspace {
 }
 
 /// Categories shown on the global settings page (game ones live in the game's tab).
-const GLOBAL: [Category; 6] = [Category::All, Category::Mods, Category::Appearance, Category::Behaviour, Category::Data, Category::Debugging];
+const GLOBAL: [Category; 7] = [Category::All, Category::Mods, Category::Appearance, Category::Behaviour, Category::Archipelago, Category::Data, Category::Debugging];
 
 fn entry_cards(p: &crate::theme::Palette, entries: Vec<Entry>) -> Vec<AnyElement> {
     let mut cards: Vec<AnyElement> = vec![];
@@ -866,7 +1050,7 @@ impl Workspace {
     pub fn render_game_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.pal;
         let storage = self.render_storage_section(cx);
-        let entries: Vec<Entry> = self.entries(cx).into_iter().filter(|e| matches!(e.cat, Category::Game | Category::Profile)).collect();
+        let entries: Vec<Entry> = self.entries(cx).into_iter().filter(|e| matches!(e.cat, Category::Game | Category::Profile | Category::GameArchipelago)).collect();
         let cards = entry_cards(&p, entries);
         div().size_full().relative().child(div().id("gset-scroll").track_scroll(&self.hero_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify())).size_full().overflow_y_scroll().child(
             div()

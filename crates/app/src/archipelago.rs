@@ -17,7 +17,7 @@ use gpui_kit::*;
 use crate::companion::Companion;
 use kastrel_core::archipelago::client::{self, Target};
 use kastrel_core::archipelago::proxy::{self, Proxy};
-use kastrel_core::archipelago::{self as ap, ApProfile, Delivery, Recipes, Role};
+use kastrel_core::archipelago::{self as ap, ApProfile, CompanionForm, Delivery, Recipes, Role};
 use kastrel_core::Error;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -89,6 +89,7 @@ impl Workspace {
     pub fn load_ap(&mut self) {
         self.ap = if self.game.is_some() { ap::load(&self.profile_dir()) } else { ApProfile::default() };
         self.ensure_proxy();
+        self.register_overlay_key();
     }
 
     /// Have the local proxy running for the current profile if its game connects on this
@@ -189,6 +190,7 @@ impl Workspace {
         }
         self.ap = new;
         self.ensure_proxy();
+        self.register_overlay_key();
         if let Some(g) = self.game.clone() {
             if let Err(e) = ap::prepare_launch(&dir, &g, &self.ap, &Recipes::current()) {
                 self.error(e);
@@ -310,6 +312,7 @@ fn dialog_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
     if cur.proxy_port == 0 {
         cur.proxy_port = proxy::free_port().unwrap_or(0);
     }
+
     let address = cx.new(|cx| InputState::new(window, cx).placeholder(tr("archipelago.gg:38281 or room link")).default_value(cur.address()));
     let slot = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Slot name")).default_value(cur.slot.clone()));
     let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Password (if the room has one)")).masked(true).default_value(cur.password.clone()));
@@ -584,11 +587,6 @@ fn dialog_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
                 body = body.child(info);
             }
 
-            let f4 = form.clone();
-            body = body.child(Checkbox::new("ap-comp").label(tr("Open the companion window when the game starts")).checked(f.companion_on_launch).on_click(move |c, window, _| {
-                f4.borrow_mut().companion_on_launch = *c;
-                window.refresh()
-            }));
         }
 
         let can_save = entered.is_some();
@@ -633,3 +631,182 @@ fn dialog_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
     });
 }
 
+
+// ====================================================================== overlay
+
+/// Where a new overlay key goes: the app's default, or the current game's own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyScope {
+    App,
+    Game,
+}
+
+impl Workspace {
+    /// How the companion shows up while the current game is played: the game's own setting,
+    /// else the app's.
+    pub fn companion_form(&self) -> CompanionForm {
+        CompanionForm::from_name(self.game_settings.companion_form.as_deref().unwrap_or(&self.settings.companion_form))
+    }
+
+    /// The key that calls up the overlay for the current game.
+    pub fn overlay_hotkey(&self) -> String {
+        self.game_settings.overlay_hotkey.clone().unwrap_or_else(|| self.settings.overlay.hotkey.clone())
+    }
+
+    /// Whether DeathLink deaths are noted in the corner of the current game.
+    pub fn deathlink_notes(&self) -> bool {
+        self.game_settings.deathlink_notes.unwrap_or(self.settings.deathlink_notes)
+    }
+
+    /// Hold the overlay key while the current profile is an Archipelago profile that uses
+    /// the overlay, and release it otherwise, so the combination stays free for other programs.
+    pub fn register_overlay_key(&mut self) {
+        let wanted = self.ap.enabled && self.companion_form() == CompanionForm::Overlay;
+        // a game that is running keeps its overlay, whatever is selected in Kastrel now
+        if !wanted && self.running.is_some() && self.overlay_key.is_some() {
+            return;
+        }
+        self.overlay_key = None;
+        self.overlay_key_error = None;
+        if !wanted {
+            return;
+        }
+        match crate::platform_win::Hotkey::register(&self.overlay_hotkey()) {
+            Ok(k) => self.overlay_key = Some(k),
+            Err(e) => self.overlay_key_error = Some(e),
+        }
+    }
+
+    /// A new key combination for the app or for the current game.
+    pub fn set_overlay_key(&mut self, scope: KeyScope, text: String, cx: &mut Context<Self>) {
+        if crate::platform_win::parse_hotkey(&text).is_none() {
+            self.overlay_key_error = Some(format!("{} {text}", tr("Not a key combination:")));
+            cx.notify();
+            return;
+        }
+        match scope {
+            KeyScope::App => {
+                self.settings.overlay.hotkey = text;
+                self.save_settings();
+            }
+            KeyScope::Game => {
+                self.game_settings.overlay_hotkey = Some(text);
+                self.save_game_settings();
+            }
+        }
+        self.overlay_key_changed(cx);
+    }
+
+    /// The key to use changed: take it, and show it on the overlay.
+    pub fn overlay_key_changed(&mut self, cx: &mut Context<Self>) {
+        self.register_overlay_key();
+        let key = self.overlay_hotkey();
+        if let Some((_, view, _)) = &self.overlay {
+            view.update(cx, |v, cx| v.set_overlay_hotkey(key, cx));
+        }
+        cx.notify();
+    }
+
+    /// The overlay key was pressed: call up the overlay of the room the game plays in, or put
+    /// it away. Without an Archipelago profile in use it does nothing.
+    pub fn overlay_key_pressed(&mut self, cx: &mut Context<Self>) {
+        if self.proxy.is_none() {
+            return;
+        }
+        // with a game started from here, the key belongs to that game's window
+        let games = match &self.running {
+            Some(r) => {
+                let game = r.game.clone();
+                Some(kastrel_core::launch::running_game_pids(&game, &mut self.sys)).filter(|pids| !pids.is_empty())
+            }
+            None => None,
+        };
+        let Some((handle, view)) = self.ensure_overlay(cx) else { return };
+        let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.overlay_hotkey(games, window, cx)));
+    }
+
+    /// The overlay window for the room of the current proxy, opened (hidden) if need be.
+    fn ensure_overlay(&mut self, cx: &mut Context<Self>) -> Option<(AnyWindowHandle, Entity<crate::companion::Companion>)> {
+        let proxy = self.proxy.as_ref()?;
+        let target = proxy.target.clone();
+        if let Some(o) = self.overlay.as_ref().filter(|o| o.2 == target) {
+            return Some((o.0, o.1.clone()));
+        }
+        // another room than before: a fresh overlay for it
+        if let Some((old, _, _)) = self.overlay.take() {
+            let _ = old.update(cx, |_, window, _| window.remove_window());
+        }
+        let proxy = self.proxy.as_ref()?;
+        let through = Some((proxy.feed(), proxy.port, proxy.watch()));
+        let watcher = proxy.watcher();
+        let cache = self.paths.archipelago_packages();
+        let pal = self.pal;
+        let game_art = crate::companion::GameArt::from(&self.eco, &self.paths);
+        let title = self.game.as_ref().map(|g| format!("{} · {}", g.display_name, self.profile)).unwrap_or_default();
+        let mut prefs = self.settings.overlay.clone();
+        prefs.hotkey = self.overlay_hotkey();
+        let t = target.clone();
+        let (handle, view) = gpui_kit::open_window(crate::companion::overlay_options(cx), cx, move |window, cx| {
+            cx.new(|cx| crate::companion::Companion::new(t, cache, through, pal, title, game_art, window, cx).into_overlay(prefs, Some(watcher)))
+        })
+        .ok()?;
+        crate::companion::overlay_window_opened(handle, cx);
+        cx.subscribe(&view, |this, _, ev: &crate::companion::OverlayChanged, _| {
+            this.settings.overlay = ev.0.clone();
+            this.save_settings();
+        })
+        .detach();
+        self.overlay = Some((handle, view.clone(), target));
+        Some((handle, view))
+    }
+
+    /// The game is running: once its window is up and in front, show which key calls up the
+    /// overlay. Returns true when there is nothing more to do for this start of the game.
+    pub fn overlay_start_hint(&mut self, pids: &[u32], cx: &mut Context<Self>) -> bool {
+        if self.overlay_key.is_none() || self.proxy.is_none() {
+            return true;
+        }
+        let Some(game) = crate::platform_win::main_window_of(pids) else { return false };
+        // wait until the player looks at the game
+        if crate::platform_win::foreground() != Some(game) {
+            return false;
+        }
+        let Some((handle, view)) = self.ensure_overlay(cx) else { return true };
+        let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.overlay_hint(game, window, cx)));
+        true
+    }
+
+    /// A key combination pressed in the settings while the overlay key is being chosen.
+    pub fn overlay_key_typed(&mut self, k: &Keystroke, cx: &mut Context<Self>) {
+        let Some(scope) = self.overlay_key_recording else { return };
+        let key = k.key.as_str();
+        if key == "escape" {
+            self.overlay_key_recording = None;
+            self.register_overlay_key();
+            cx.notify();
+            return;
+        }
+        let mut parts: Vec<String> = vec![];
+        for (on, name) in [(k.modifiers.control, "Ctrl"), (k.modifiers.alt, "Alt"), (k.modifiers.shift, "Shift"), (k.modifiers.platform, "Win")] {
+            if on {
+                parts.push(name.into());
+            }
+        }
+        let mut name = key.to_string();
+        if let Some(first) = name.get(0..1) {
+            name = format!("{}{}", first.to_uppercase(), &name[1..]);
+        }
+        parts.push(name);
+        let combo = parts.join("+");
+        match crate::platform_win::parse_hotkey(&combo) {
+            None => self.overlay_key_error = Some(format!("{} {combo}", tr("This key cannot be used:"))),
+            // a single letter or digit would swallow that key in every program
+            Some((0, vk)) if !(0x70..=0x87).contains(&vk) => self.overlay_key_error = Some(tr("Hold Ctrl, Alt or Shift with it, or use one of the F keys.").into()),
+            Some(_) => {
+                self.overlay_key_recording = None;
+                self.set_overlay_key(scope, combo, cx);
+            }
+        }
+        cx.notify();
+    }
+}

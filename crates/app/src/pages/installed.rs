@@ -547,7 +547,7 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().flex().items_center().gap_2().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child("Kastrel Archipelago Bridge")).child(tag("Archipelago", p.accent)))
-                                .child(div().text_xs().text_color(p.dim).truncate().child(format!("v{} {} Kastrel · {}", kastrel_core::archipelago::BRIDGE_VERSION, tr("by"), tr("connects the game to the multiworld by itself")))),
+                                .child(div().text_xs().text_color(p.dim).truncate().child(format!("v{} {} Kastrel", kastrel_core::archipelago::BRIDGE_VERSION, tr("by")))),
                         )
                         .child(icon(IconName::Lock).size_4().text_color(p.dim))
                         .into_any_element(),
@@ -640,6 +640,8 @@ impl Workspace {
         let selected = self.inst.selected.contains(&m.name);
         let expanded = self.inst.expanded.contains(&m.name) || self.settings.expanded_cards && !self.inst.expanded.contains(&format!("!{}", m.name));
         let is_loader = self.eco.is_modloader(game, &m.name);
+        // the mod loader always loads first, so where it stands in the list means nothing
+        let can_reorder = can_reorder && !is_loader;
         // belongs to the Archipelago setup: shown, but not to be switched off or removed
         let ap_locked = self.ap_locked_mods().contains(&m.name);
         let issues = deps::issues(m, &self.mods);

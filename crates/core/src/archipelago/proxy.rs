@@ -57,6 +57,17 @@ impl Drop for Watch {
     }
 }
 
+/// Source of [`Watch`]es of one proxy.
+#[derive(Clone)]
+pub struct Watcher(Arc<AtomicUsize>);
+
+impl Watcher {
+    pub fn watch(&self) -> Watch {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Watch(self.0.clone())
+    }
+}
+
 /// Start or stop the viewer login as needed. Called from the proxy's loop.
 fn manage_viewer(ctx: &Arc<Ctx>) {
     let wanted = ctx.watchers.load(Ordering::Relaxed) > 0 && ctx.games.load(Ordering::Relaxed) == 0 && !ctx.shared.stop.load(Ordering::Relaxed);
@@ -146,6 +157,11 @@ impl Proxy {
     pub fn watch(&self) -> Watch {
         self.watchers.fetch_add(1, Ordering::Relaxed);
         Watch(self.watchers.clone())
+    }
+
+    /// Hands out [`Watch`]es later, for a window that is not always in view (the overlay).
+    pub fn watcher(&self) -> Watcher {
+        Watcher(self.watchers.clone())
     }
 
     /// The game is connected through the proxy right now.

@@ -131,6 +131,16 @@ pub fn update_tmp_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playtime_adds_up_and_stays_on_this_computer() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(playtime(tmp.path()), 0);
+        assert_eq!(add_playtime(tmp.path(), 90).unwrap(), 90);
+        assert_eq!(add_playtime(tmp.path(), 30).unwrap(), 120);
+        assert_eq!(playtime(tmp.path()), 120);
+        assert!(playtime_file(tmp.path()).starts_with(tmp.path().join("_state").join("kastrel-local")));
+    }
     #[test]
     fn names() {
         assert_eq!(check_name("", &[]), NameCheck::Empty);
@@ -154,6 +164,32 @@ pub struct ProfileMeta {
     /// File name of the banner image inside the meta dir.
     pub banner: Option<String>,
     pub description: Option<String>,
+}
+
+/// Time played with a profile, in seconds. It is kept on this computer only and does not
+/// travel with shared profiles.
+pub fn playtime(profile: &Path) -> u64 {
+    fs::read_to_string(playtime_file(profile))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("seconds").and_then(|s| s.as_u64()))
+        .unwrap_or(0)
+}
+
+/// Add to the time played with a profile; returns the new total.
+pub fn add_playtime(profile: &Path, seconds: u64) -> Result<u64> {
+    let total = playtime(profile) + seconds;
+    let file = playtime_file(profile);
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&file, serde_json::json!({ "seconds": total }).to_string())?;
+    Ok(total)
+}
+
+fn playtime_file(profile: &Path) -> PathBuf {
+    // the folder of things that stay on this computer (see `archipelago::LOCAL_DIR`)
+    profile.join("_state").join("kastrel-local").join("playtime.json")
 }
 
 pub const META_DIR: &str = "_state/kastrel";

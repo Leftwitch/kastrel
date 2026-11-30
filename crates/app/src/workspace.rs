@@ -81,6 +81,14 @@ pub struct RunningGame {
     pub seen: bool,
     pub hidden: bool,
     pub last_check: Instant,
+    /// The note about the overlay key was shown (or is not due) for this start of the game.
+    pub hinted: bool,
+    /// The profile it was started with, for its time played.
+    pub profile: String,
+    pub profile_dir: PathBuf,
+    /// Time played that is not written down yet, and when the game was last seen running.
+    pub played: Duration,
+    pub last_alive: Option<Instant>,
 }
 
 pub struct Workspace {
@@ -127,6 +135,8 @@ pub struct Workspace {
     pending_args: Vec<String>,
     pub show_all_games: bool,
     pub profile_counts: HashMap<String, usize>,
+    /// Time played per profile of the current game, in seconds.
+    pub playtimes: HashMap<String, u64>,
     inbox_tick: u32,
     pub proto_registered: bool,
     offered_r2: bool,
@@ -155,6 +165,19 @@ pub struct Workspace {
     pub companion: Option<AnyWindowHandle>,
     /// Local proxy the game of the current Archipelago profile connects through.
     pub proxy: Option<kastrel_core::archipelago::proxy::Proxy>,
+    /// The key that calls up the overlay, while it is registered.
+    pub overlay_key: Option<crate::platform_win::Hotkey>,
+    /// Why the overlay key could not be registered.
+    pub overlay_key_error: Option<String>,
+    /// The settings are waiting for a new key combination to be pressed, for the app or the game.
+    pub overlay_key_recording: Option<crate::archipelago::KeyScope>,
+    pub overlay_key_focus: FocusHandle,
+    pub game_key_focus: FocusHandle,
+    /// The DeathLink note showing right now, and the deaths already noted (proxy port, count).
+    pub death_note: Option<AnyWindowHandle>,
+    pub deaths_seen: (u16, usize),
+    /// The overlay over the game, and the room it shows.
+    pub overlay: Option<(AnyWindowHandle, Entity<crate::companion::Companion>, kastrel_core::archipelago::client::Target)>,
     /// Redraw the whole window (open dialogs included) on the next frame.
     pub needs_refresh: bool,
 }
@@ -183,6 +206,18 @@ impl Workspace {
         })
         .detach();
         let images = Images::new(paths.image_cache());
+        let overlay_key_focus = cx.focus_handle();
+        let game_key_focus = cx.focus_handle();
+        // clicked elsewhere while the settings waited for the key: keep the old one
+        for focus in [&overlay_key_focus, &game_key_focus] {
+            cx.on_blur(focus, window, |this: &mut Self, _, cx| {
+                if this.overlay_key_recording.take().is_some() {
+                    this.register_overlay_key();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let mut ws = Self {
             focus: cx.focus_handle(),
             list_focus: cx.focus_handle(),
@@ -227,6 +262,7 @@ impl Workspace {
             pending_args: args,
             show_all_games: false,
             profile_counts: HashMap::new(),
+            playtimes: HashMap::new(),
             inbox_tick: 0,
             proto_registered: false,
             offered_r2: false,
@@ -250,6 +286,14 @@ impl Workspace {
             ap_autocheck: None,
             companion: None,
             proxy: None,
+            overlay_key: None,
+            overlay_key_error: None,
+            overlay_key_recording: None,
+            overlay_key_focus,
+            game_key_focus,
+            overlay: None,
+            death_note: None,
+            deaths_seen: (0, 0),
             needs_refresh: false,
         };
         cx.observe_window_bounds(window, |this, window, _| {
@@ -317,6 +361,11 @@ impl Workspace {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        let presses = self.overlay_key.as_ref().map(|k| k.presses.try_iter().count()).unwrap_or(0);
+        for _ in 0..presses {
+            self.overlay_key_pressed(cx);
+        }
+        self.note_deaths(cx);
         let mut changed = self.images.poll();
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -488,11 +537,12 @@ impl Workspace {
                 }
             }
             Msg::GameLaunched { game } => {
-                self.running = Some(RunningGame { game, started: Instant::now(), seen: false, hidden: false, last_check: Instant::now() });
+                self.running = Some(RunningGame { game, started: Instant::now(), seen: false, hidden: false, last_check: Instant::now(), hinted: false, profile: self.profile.clone(), profile_dir: self.profile_dir(), played: Duration::ZERO, last_alive: None });
                 if self.settings.tray_while_playing {
                     self.hide_to_tray();
                 }
-                if self.ap.enabled && self.ap.is_complete() && self.ap.companion_on_launch {
+                // only in the form chosen for the profile; the overlay waits for its key
+                if self.ap.enabled && self.ap.is_complete() && self.companion_form() == kastrel_core::archipelago::CompanionForm::Window {
                     self.open_companion(cx);
                 }
             }
@@ -738,6 +788,7 @@ impl Workspace {
         self.profiles = profile::list(&dir);
         self.profile_counts = self.profiles.iter().map(|p| (p.clone(), read_mod_list(&dir.join(p)).map(|m| m.len()).unwrap_or(0))).collect();
         self.metas = self.profiles.iter().map(|p| (p.clone(), profile::load_meta(&dir.join(p)))).collect();
+        self.playtimes = self.profiles.iter().map(|p| (p.clone(), profile::playtime(&dir.join(p)))).collect();
         self.meta = self.metas.get(&self.profile).cloned().unwrap_or_default();
         self.load_ap();
     }
@@ -1254,16 +1305,37 @@ impl Workspace {
             return;
         }
         r.last_check = Instant::now();
-        let alive = !kastrel_core::launch::running_game_pids(&r.game, &mut self.sys).is_empty();
-        if alive {
+        let pids = kastrel_core::launch::running_game_pids(&r.game, &mut self.sys);
+        if !pids.is_empty() {
             r.seen = true;
+            // time played: what passed since the last look, written down once a minute
+            let now = Instant::now();
+            if let Some(last) = r.last_alive {
+                r.played += now.duration_since(last).min(Duration::from_secs(10));
+            }
+            r.last_alive = Some(now);
+            let (save, hint_due) = (r.played >= Duration::from_secs(60), !r.hinted && r.started.elapsed() > Duration::from_secs(10));
+            if save {
+                self.save_playtime();
+            }
+            // a little after the start, so it lands on the game's window and not on a splash screen
+            if hint_due && self.overlay_start_hint(&pids, cx) {
+                if let Some(r) = &mut self.running {
+                    r.hinted = true;
+                }
+            }
             return;
         }
         // not running: either exited, or never started (give it 3 minutes)
         if r.seen || r.started.elapsed() > Duration::from_secs(180) {
             let name = r.game.display_name.clone();
             let was_hidden = r.hidden;
+            self.save_playtime();
             self.running = None;
+            // the game is gone: nothing left to lie over
+            if let Some((_, view, _)) = &self.overlay {
+                view.update(cx, |v, cx| v.overlay_dismiss(cx));
+            }
             if was_hidden {
                 self.tray = None;
                 self.bring_to_front();
@@ -1271,6 +1343,51 @@ impl Workspace {
             self.toast(format!("{name} has been closed"));
             self.reload_mods();
             cx.notify();
+        }
+    }
+
+    /// Someone died with DeathLink since the last look: show it in the corner of the game.
+    fn note_deaths(&mut self, cx: &mut Context<Self>) {
+        let Some(proxy) = &self.proxy else { return };
+        let (total, latest) = proxy.feed().deaths();
+        // another proxy (another profile): what it saw before does not count as new
+        if self.deaths_seen.0 != proxy.port {
+            self.deaths_seen = (proxy.port, total);
+            return;
+        }
+        if total <= self.deaths_seen.1 {
+            return;
+        }
+        self.deaths_seen.1 = total;
+        let Some(death) = latest.filter(|_| self.deathlink_notes()) else { return };
+        // over the game started from here, else over the window in front if it is not Kastrel
+        let game = match &self.running {
+            Some(r) => {
+                let g = r.game.clone();
+                crate::platform_win::main_window_of(&kastrel_core::launch::running_game_pids(&g, &mut self.sys))
+            }
+            None => crate::platform_win::foreground().filter(|f| crate::platform_win::pid_of(*f) != std::process::id()),
+        };
+        let previous = self.death_note.take();
+        self.death_note = crate::death_note::show(death, self.pal, game, previous, cx);
+    }
+
+    /// Write down the time played with the running game's profile that is not written yet.
+    fn save_playtime(&mut self) {
+        let Some(r) = &mut self.running else { return };
+        let secs = r.played.as_secs();
+        if secs == 0 {
+            return;
+        }
+        r.played -= Duration::from_secs(secs);
+        let (name, dir) = (r.profile.clone(), r.profile_dir.clone());
+        match profile::add_playtime(&dir, secs) {
+            // shown for the profiles of the game that is selected in Kastrel
+            Ok(total) if self.profile_dir().parent() == dir.parent() => {
+                self.playtimes.insert(name, total);
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("could not save the time played: {e}"),
         }
     }
 

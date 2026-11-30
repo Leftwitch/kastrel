@@ -39,6 +39,36 @@ pub enum Role {
     Join,
 }
 
+/// How the companion shows up while an Archipelago game is played.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompanionForm {
+    /// An overlay over the game, called up with a key.
+    #[default]
+    Overlay,
+    /// A window of its own that opens when the game starts.
+    Window,
+    /// Nothing by itself; the companion can still be opened by hand.
+    Off,
+}
+
+impl CompanionForm {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::Window => "window",
+            Self::Off => "off",
+        }
+    }
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "window" => Self::Window,
+            "off" => Self::Off,
+            _ => Self::Overlay,
+        }
+    }
+}
+
 /// Archipelago settings of one profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,8 +82,6 @@ pub struct ApProfile {
     pub role: Role,
     /// Connect the game automatically where a recipe allows it.
     pub auto_connect: bool,
-    /// Open the companion window when the game starts.
-    pub companion_on_launch: bool,
     /// Players of the room as (slot name, game), remembered from the last successful look so
     /// the slot can be picked from a list.
     pub known_slots: Vec<(String, String)>,
@@ -72,7 +100,6 @@ impl Default for ApProfile {
             password: String::new(),
             role: Role::Host,
             auto_connect: true,
-            companion_on_launch: true,
             known_slots: vec![],
             proxy_port: 0,
         }

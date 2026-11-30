@@ -6,6 +6,7 @@
 //! hand and Kastrel only shows the data).
 //!
 //! The data lives in `<profile>/_state/kastrel-local/`, which never goes into exports.
+pub mod art;
 pub mod client;
 pub mod proxy;
 pub mod recipe;

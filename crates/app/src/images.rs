@@ -65,6 +65,11 @@ impl Images {
         None
     }
 
+    /// True once a download of this address has been tried and came back with nothing.
+    pub fn failed(&self, url: &str) -> bool {
+        matches!(self.map.get(url), Some(ImgState::Failed))
+    }
+
     /// Apply finished downloads; returns true if anything changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;

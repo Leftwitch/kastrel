@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod archipelago;
+mod companion;
 mod dialogs;
 mod i18n;
 mod images;
@@ -31,6 +32,11 @@ use workspace::Workspace;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if args.first().map(String::as_str) == Some("--companion-preview") {
+        companion::preview(&args[1..]);
+        return;
+    }
     let app_dir = kastrel_core::paths::Paths::default_app_dir();
     let other_instance = match args.iter().position(|a| a == kastrel_core::update::AFTER_UPDATE_ARG) {
         Some(i) => {

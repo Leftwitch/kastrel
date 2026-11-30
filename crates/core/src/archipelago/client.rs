@@ -330,6 +330,24 @@ pub struct HintView {
     pub in_my_world: bool,
 }
 
+/// One location of the own world and what lies there. The server tells a slot this about its
+/// own locations (and only those), so this is the complete picture of what the own world
+/// still holds for everybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldItem {
+    pub location_id: i64,
+    pub location: String,
+    pub item: String,
+    /// Bit flags: 1 unlocks progress, 2 useful, 4 trap.
+    pub flags: i64,
+    pub receiver: String,
+    pub receiver_game: String,
+    /// The item is for the own slot.
+    pub mine: bool,
+    /// The location has been checked, the item is on its way or delivered.
+    pub checked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     pub status: Status,
@@ -345,11 +363,19 @@ pub struct State {
     pub hint_points: i64,
     /// Percent of the own locations one hint costs.
     pub hint_cost: i64,
+    /// The data comes from the game's own connection (through the proxy), not from a viewer login.
+    pub through_game: bool,
+    /// The own slot's game.
+    pub game: String,
+    /// Every location of the own world with its item (empty until the server answered).
+    pub world: Vec<WorldItem>,
+    /// All item names the own game knows. Not all of them have to be part of this multiworld.
+    pub item_names: Vec<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { status: Status::Connecting, seed: String::new(), slot: 0, team: 0, players: vec![], log: VecDeque::new(), items: vec![], hints: vec![], checked: 0, locations: 0, hint_points: 0, hint_cost: 0 }
+        Self { status: Status::Connecting, seed: String::new(), slot: 0, team: 0, players: vec![], log: VecDeque::new(), items: vec![], hints: vec![], checked: 0, locations: 0, hint_points: 0, hint_cost: 0, through_game: false, game: String::new(), world: vec![], item_names: vec![] }
     }
 }
 
@@ -467,6 +493,9 @@ impl Shared {
     pub(crate) fn new(status: Status) -> Arc<Self> {
         Arc::new(Self { state: Mutex::new(State { status, ..Default::default() }), revision: AtomicU64::new(1), stop: AtomicBool::new(false) })
     }
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        f(&self.state.lock().unwrap())
+    }
     pub(crate) fn update(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
         self.revision.fetch_add(1, Ordering::Relaxed);
@@ -517,11 +546,15 @@ pub(crate) struct Tracker {
     status_prefix: String,
     seed: String,
     hint_cost: i64,
+    /// Ids of all locations of the own world.
+    locations: Vec<i64>,
+    /// Those of them that have been checked.
+    checked_ids: std::collections::HashSet<i64>,
 }
 
 impl Tracker {
     pub(crate) fn new(shared: Arc<Shared>, cache_dir: PathBuf) -> Self {
-        Self { shared, cache_dir, names: Names::default(), me: 0, team: 0, hints_key: String::new(), status_prefix: String::new(), seed: String::new(), hint_cost: 0 }
+        Self { shared, cache_dir, names: Names::default(), me: 0, team: 0, hints_key: String::new(), status_prefix: String::new(), seed: String::new(), hint_cost: 0, locations: vec![], checked_ids: Default::default() }
     }
 
     /// The server's greeting. Loads the id to name tables that are cached under their checksum
@@ -569,8 +602,14 @@ impl Tracker {
         self.team = team;
         self.names.me = me;
         self.names.slots = room.iter().map(|p| (p.slot, (if p.alias.is_empty() { p.name.clone() } else { p.alias.clone() }, p.game.clone()))).collect();
-        let count = |k: &str| connected.get(k).and_then(|l| l.as_array()).map(|a| a.len()).unwrap_or(0);
-        let (checked, missing) = (count("checked_locations"), count("missing_locations"));
+        let ids = |k: &str| -> Vec<i64> { connected.get(k).and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default() };
+        let (checked_ids, missing_ids) = (ids("checked_locations"), ids("missing_locations"));
+        let (checked, missing) = (checked_ids.len(), missing_ids.len());
+        self.checked_ids = checked_ids.iter().copied().collect();
+        self.locations = missing_ids.into_iter().chain(checked_ids).collect();
+        let my_game = self.names.slots.get(&me).map(|(_, g)| g.clone()).unwrap_or_default();
+        let mut item_names: Vec<String> = self.names.games.get(&my_game).map(|g| g.items.values().cloned().collect()).unwrap_or_default();
+        item_names.sort_by_key(|n| n.to_lowercase());
         let (names, seed, hint_cost) = (&self.names, self.seed.clone(), self.hint_cost);
         self.shared.update(|s| {
             s.status = Status::Connected;
@@ -583,6 +622,9 @@ impl Tracker {
             s.locations = checked + missing;
             s.items.clear();
             s.hints.clear();
+            s.world.clear();
+            s.game = my_game;
+            s.item_names = item_names;
             s.players = room.iter().map(|p| PlayerView { slot: p.slot, name: names.player(p.slot), game: p.game.clone(), status: 0, me: p.slot == me }).collect();
         });
         self.hints_key = format!("_read_hints_{team}_{me}");
@@ -590,6 +632,40 @@ impl Tracker {
         let mut keys: Vec<String> = room.iter().map(|p| format!("{}{}", self.status_prefix, p.slot)).collect();
         keys.push(self.hints_key.clone());
         keys
+    }
+
+    /// The request for what lies at every location of the own world, to send after the login.
+    /// The server answers each such request with exactly one `LocationInfo`.
+    pub(crate) fn scout_request(&self) -> Option<Value> {
+        (!self.locations.is_empty()).then(|| json!({"cmd": "LocationScouts", "locations": self.locations, "create_as_hint": 0}))
+    }
+
+    /// The answer to [`Tracker::scout_request`].
+    pub(crate) fn location_info(&mut self, p: &Value) {
+        let me = self.me;
+        let world: Vec<WorldItem> = p
+            .get("locations")
+            .and_then(|l| l.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|it| {
+                        let n = |k: &str| it.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+                        let (id, receiver) = (n("location"), n("player"));
+                        WorldItem {
+                            location_id: id,
+                            location: self.names.location(id, me),
+                            item: self.names.item(n("item"), receiver),
+                            flags: n("flags"),
+                            receiver: self.names.player(receiver),
+                            receiver_game: self.names.slots.get(&receiver).map(|(_, g)| g.clone()).unwrap_or_default(),
+                            mine: receiver == me,
+                            checked: self.checked_ids.contains(&id),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.shared.update(|s| s.world = world);
     }
 
     /// A data storage key that [`Tracker::connected`] asked for.
@@ -648,7 +724,9 @@ impl Tracker {
                 });
             }
             "RoomUpdate" => {
-                let add = p.get("checked_locations").and_then(|l| l.as_array()).map(|a| a.len());
+                let newly: Vec<i64> = p.get("checked_locations").and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|id| !self.checked_ids.contains(id)).collect()).unwrap_or_default();
+                self.checked_ids.extend(newly.iter().copied());
+                let add = p.get("checked_locations").and_then(|l| l.as_array()).map(|_| newly.len());
                 let points = p.get("hint_points").and_then(|x| x.as_i64());
                 if let Some(players) = p.get("players").and_then(|x| x.as_array()) {
                     for pl in players {
@@ -670,6 +748,11 @@ impl Tracker {
                     for pl in &mut s.players {
                         pl.name = names.player(pl.slot);
                     }
+                    for w in &mut s.world {
+                        if newly.contains(&w.location_id) {
+                            w.checked = true;
+                        }
+                    }
                 });
             }
             "Retrieved" => {
@@ -685,6 +768,7 @@ impl Tracker {
                 }
             }
             "DataPackage" => self.data_package(p),
+            "LocationInfo" => self.location_info(p),
             _ => {}
         }
     }
@@ -704,7 +788,7 @@ impl Session {
         let shared = Shared::new(Status::Connecting);
         let (cmd, rx) = channel();
         let (s2, t2) = (shared.clone(), target.clone());
-        std::thread::Builder::new().name("kastrel-archipelago".into()).spawn(move || run(t2, cache_dir, s2, rx)).expect("spawn archipelago thread");
+        std::thread::Builder::new().name("kastrel-archipelago".into()).spawn(move || run(&t2, &cache_dir, &s2, &rx, &s2.stop)).expect("spawn archipelago thread");
         Self { feed: Feed { shared, cmd }, target }
     }
 
@@ -725,9 +809,10 @@ enum End {
     Retry(Error),
 }
 
-fn run(target: Target, cache_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Cmd>) {
+/// A viewer login that is kept up until `stop` is set or the server refuses it.
+pub(crate) fn run(target: &Target, cache_dir: &Path, shared: &Arc<Shared>, rx: &Receiver<Cmd>, stop: &AtomicBool) {
     loop {
-        match session(&target, &cache_dir, &shared, &rx) {
+        match session(target, cache_dir, shared, rx, stop) {
             End::Stopped => return,
             End::Fatal(e) => {
                 shared.update(|s| s.status = Status::Failed(e));
@@ -737,7 +822,7 @@ fn run(target: Target, cache_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Cmd
                 shared.update(|s| s.status = Status::Reconnecting(e.message.clone()));
                 let until = Instant::now() + RETRY_AFTER;
                 while Instant::now() < until {
-                    if shared.stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -747,17 +832,16 @@ fn run(target: Target, cache_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Cmd
     }
 }
 
-fn session(target: &Target, cache_dir: &Path, shared: &Arc<Shared>, rx: &Receiver<Cmd>) -> End {
+fn session(target: &Target, cache_dir: &Path, shared: &Arc<Shared>, rx: &Receiver<Cmd>, stop: &AtomicBool) -> End {
     macro_rules! retry {
         ($e:expr) => {
             match $e {
                 Ok(v) => v,
-                Err(_) if shared.stop.load(Ordering::Relaxed) => return End::Stopped,
+                Err(_) if stop.load(Ordering::Relaxed) => return End::Stopped,
                 Err(e) => return End::Retry(e),
             }
         };
     }
-    let stop = &shared.stop;
     let mut ws = retry!(ws::Client::connect(&target.host, target.port));
     ws.set_poll(POLL);
     let (info, _) = retry!(wait_for(&mut ws, &["RoomInfo"], Some(stop)));
@@ -776,6 +860,9 @@ fn session(target: &Target, cache_dir: &Path, shared: &Arc<Shared>, rx: &Receive
     }
     let keys = tracker.connected(&connected);
     retry!(send(&mut ws, json!([{"cmd": "Get", "keys": keys}, {"cmd": "SetNotify", "keys": keys}])));
+    if let Some(scout) = tracker.scout_request() {
+        retry!(send(&mut ws, json!([scout])));
+    }
     loop {
         if stop.load(Ordering::Relaxed) {
             ws.close();
@@ -859,6 +946,14 @@ pub(crate) mod tests {
                                     }
                                     json!([answer, {"cmd": "SetReply", "key": "_read_client_status_0_2", "value": 30}])
                                 }
+                                // what lies where in slot 1's world: 70 and 71 hold items for Mag, 72 and 73 own ones
+                                "LocationScouts" => {
+                                    let locations: Vec<Value> = p["locations"].as_array().unwrap().iter().map(|l| {
+                                        let id = l.as_i64().unwrap();
+                                        if id <= 71 { json!({"item": 9, "location": id, "player": 2, "flags": 1, "class": "NetworkItem"}) } else { json!({"item": 7, "location": id, "player": 1, "flags": 0, "class": "NetworkItem"}) }
+                                    }).collect();
+                                    json!([{"cmd": "LocationInfo", "locations": locations}])
+                                }
                                 "Say" => json!([{"cmd": "PrintJSON", "type": "Chat", "slot": 1, "team": 0, "message": p["text"], "data": [{"text": format!("Justin: {}", p["text"].as_str().unwrap())}]}]),
                                 _ => continue,
                             };
@@ -929,6 +1024,13 @@ pub(crate) mod tests {
         assert_eq!((h.item.as_str(), h.location.as_str(), h.finding.as_str(), h.for_me, h.in_my_world, h.status), ("Shovel", "Shop Item 1", "Mag", true, false, 30));
         wait_until(&f, "status", |st| st.players.iter().any(|p| p.name == "Mag" && p.status == 30));
         assert!(st.players.iter().any(|p| p.me && p.game == "Lethal Company"));
+        // what the own world holds, and for whom
+        let st = wait_until(&f, "own world", |st| st.world.len() == 4);
+        assert_eq!(st.game, "Lethal Company");
+        assert_eq!(st.item_names, vec!["Shovel"]);
+        let for_mag: Vec<&WorldItem> = st.world.iter().filter(|w| !w.mine).collect();
+        assert_eq!(for_mag.iter().map(|w| (w.location_id, w.item.as_str(), w.receiver.as_str(), w.checked)).collect::<Vec<_>>(), vec![(71, "Strength Upgrade", "Mag", true), (70, "Strength Upgrade", "Mag", true)]);
+        assert!(st.world.iter().filter(|w| w.mine).all(|w| w.item == "Shovel" && !w.checked && w.receiver_game == "Lethal Company"));
         // data packages were cached by checksum
         assert!(tmp.path().join("abc123.json").is_file() && tmp.path().join("def456.json").is_file());
 

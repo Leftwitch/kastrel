@@ -7,14 +7,14 @@
 //! along to feed the companion window. That way a slot has a single connection: the game's.
 //!
 //! The proxy only listens on this computer and only while Kastrel runs.
-use super::client::{cmd, fetch_packages, net_err, parse_packets, refused, Cmd, Feed, Shared, Status, Target, Tracker};
+use super::client::{cmd, fetch_packages, net_err, parse_packets, refused, run as view, Cmd, Feed, Shared, Status, Target, Tracker};
 use super::ws;
 use crate::Result;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +32,7 @@ pub struct Proxy {
     pub port: u16,
     pub target: Target,
     games: Arc<AtomicUsize>,
+    watchers: Arc<AtomicUsize>,
 }
 
 struct Ctx {
@@ -40,6 +41,43 @@ struct Ctx {
     shared: Arc<Shared>,
     say: Mutex<Receiver<Cmd>>,
     games: Arc<AtomicUsize>,
+    /// Companion windows that are open. While there is one and the game is not connected,
+    /// Kastrel keeps a viewer login of its own, so the window is not empty before the game runs.
+    watchers: Arc<AtomicUsize>,
+    viewer_stop: AtomicBool,
+    viewer_active: AtomicBool,
+}
+
+/// Held by a companion window for as long as it is open.
+pub struct Watch(Arc<AtomicUsize>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Start or stop the viewer login as needed. Called from the proxy's loop.
+fn manage_viewer(ctx: &Arc<Ctx>) {
+    let wanted = ctx.watchers.load(Ordering::Relaxed) > 0 && ctx.games.load(Ordering::Relaxed) == 0 && !ctx.shared.stop.load(Ordering::Relaxed);
+    let active = ctx.viewer_active.load(Ordering::Relaxed);
+    if active && !wanted {
+        ctx.viewer_stop.store(true, Ordering::Relaxed);
+    } else if wanted && !active && !ctx.shared.with(|s| matches!(s.status, Status::Failed(_))) {
+        ctx.viewer_stop.store(false, Ordering::Relaxed);
+        ctx.viewer_active.store(true, Ordering::Relaxed);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("kastrel-ap-viewer".into()).spawn(move || {
+            ctx.shared.update(|s| s.status = Status::Connecting);
+            if let Ok(say) = ctx.say.lock() {
+                view(&ctx.target, &ctx.cache_dir, &ctx.shared, &say, &ctx.viewer_stop);
+            }
+            ctx.viewer_active.store(false, Ordering::Relaxed);
+        });
+        if spawned.is_err() {
+            // could not start: try again on a later round
+        }
+    }
 }
 
 /// A port on this computer that is free right now.
@@ -58,11 +96,22 @@ impl Proxy {
         let shared = Shared::new(Status::Waiting);
         let (say, rx) = channel();
         let games = Arc::new(AtomicUsize::new(0));
-        let ctx = Arc::new(Ctx { target: target.clone(), cache_dir, shared: shared.clone(), say: Mutex::new(rx), games: games.clone() });
+        let watchers = Arc::new(AtomicUsize::new(0));
+        let ctx = Arc::new(Ctx {
+            target: target.clone(),
+            cache_dir,
+            shared: shared.clone(),
+            say: Mutex::new(rx),
+            games: games.clone(),
+            watchers: watchers.clone(),
+            viewer_stop: AtomicBool::new(false),
+            viewer_active: AtomicBool::new(false),
+        });
         std::thread::Builder::new()
             .name("kastrel-ap-proxy".into())
             .spawn(move || {
                 while !ctx.shared.stop.load(Ordering::Relaxed) {
+                    manage_viewer(&ctx);
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let ctx = ctx.clone();
@@ -72,6 +121,7 @@ impl Proxy {
                                 // a later connection may already have taken over the display
                                 if ctx.games.fetch_sub(1, Ordering::Relaxed) == 1 {
                                     ctx.shared.update(|s| {
+                                        s.through_game = false;
                                         if !matches!(s.status, Status::Failed(_)) {
                                             s.status = Status::Waiting;
                                         }
@@ -84,11 +134,18 @@ impl Proxy {
                 }
             })
             .map_err(|e| net_err("Local proxy", e))?;
-        Ok(Self { feed: Feed { shared, cmd: say }, port, target, games })
+        Ok(Self { feed: Feed { shared, cmd: say }, port, target, games, watchers })
     }
 
     pub fn feed(&self) -> Feed {
         self.feed.clone()
+    }
+
+    /// Tell the proxy that a companion window is open. Until the returned guard is dropped,
+    /// Kastrel logs in as a viewer whenever the game is not connected.
+    pub fn watch(&self) -> Watch {
+        self.watchers.fetch_add(1, Ordering::Relaxed);
+        Watch(self.watchers.clone())
     }
 
     /// The game is connected through the proxy right now.
@@ -120,6 +177,12 @@ fn relay(tcp: TcpStream, ctx: &Ctx) {
     // on the socket itself: on Windows a timeout belongs to the handle it was set on
     let _ = game.get_ref().set_read_timeout(Some(POLL));
 
+    // the game takes over: the viewer login leaves first, so the slot never has two connections
+    ctx.viewer_stop.store(true, Ordering::Relaxed);
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while ctx.viewer_active.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     ctx.shared.update(|s| s.status = Status::Connecting);
     let mut server = match ws::Client::connect(&ctx.target.host, ctx.target.port) {
         Ok(s) => s,
@@ -133,6 +196,10 @@ fn relay(tcp: TcpStream, ctx: &Ctx) {
     let mut tracker = Tracker::new(ctx.shared.clone(), ctx.cache_dir.clone());
     // data storage keys the game itself subscribed to
     let mut game_keys: HashSet<String> = HashSet::new();
+    // Who asked what lies at locations, in the order the requests went out: true = Kastrel.
+    // The server answers each request with one packet, in order, so this tells whose answer
+    // the next `LocationInfo` is.
+    let mut scouts: std::collections::VecDeque<bool> = Default::default();
 
     let problem: Option<String> = 'run: loop {
         if ctx.shared.stop.load(Ordering::Relaxed) {
@@ -155,6 +222,7 @@ fn relay(tcp: TcpStream, ctx: &Ctx) {
                                         game_keys.extend(keys.iter().filter_map(|k| k.as_str().map(String::from)));
                                     }
                                 }
+                                "LocationScouts" => scouts.push_back(false),
                                 _ => {}
                             }
                         }
@@ -196,14 +264,30 @@ fn relay(tcp: TcpStream, ctx: &Ctx) {
                         }
                         "Connected" => {
                             let keys = tracker.connected(&p);
-                            let ask = json!([{"cmd": "Get", "keys": keys, MARK: 1}, {"cmd": "SetNotify", "keys": keys}]);
-                            if let Err(e) = server.send(&ask.to_string()) {
+                            ctx.shared.update(|s| s.through_game = true);
+                            let mut ask = vec![json!({"cmd": "Get", "keys": keys, MARK: 1}), json!({"cmd": "SetNotify", "keys": keys})];
+                            if let Some(scout) = tracker.scout_request() {
+                                ask.push(scout);
+                                scouts.push_back(true);
+                            }
+                            if let Err(e) = server.send(&Value::Array(ask).to_string()) {
                                 break 'run Some(e.message);
                             }
                         }
                         "ConnectionRefused" => {
                             let e = refused(&p, &ctx.target.slot);
                             ctx.shared.update(|s| s.status = Status::Failed(e));
+                        }
+                        // the answer to a request of Kastrel's own stays here
+                        "LocationInfo" => {
+                            if scouts.pop_front() == Some(true) {
+                                tracker.packet(&p);
+                                pass = false;
+                            }
+                        }
+                        // a refused request gets no `LocationInfo`
+                        "InvalidPacket" if p.get("original_cmd").and_then(|c| c.as_str()) == Some("LocationScouts") => {
+                            pass = scouts.pop_front() != Some(true);
                         }
                         "Retrieved" if p.get(MARK).is_some() => {
                             tracker.packet(&p);
@@ -313,6 +397,15 @@ mod tests {
         assert_eq!(own[0]["cmd"], "Retrieved", "the game's own request is answered: {own:?}");
         assert!(own[0].get(MARK).is_none());
 
+        // both ask what lies at locations: each gets its own answer
+        let st = wait_until(&feed, "own world", |st| st.world.len() == 4);
+        let shop = st.world.iter().find(|w| w.location == "Log - Smells Here!").unwrap();
+        assert_eq!((shop.item.as_str(), shop.receiver.as_str(), shop.receiver_game.as_str(), shop.checked, shop.mine), ("Strength Upgrade", "Mag", "R.E.P.O", true, false));
+        assert_eq!(st.world.iter().filter(|w| !w.checked).count(), 2, "one more was checked by the RoomUpdate: {:?}", st.world);
+        game.send(Message::text(json!([{"cmd": "LocationScouts", "locations": [72], "create_as_hint": 0}]).to_string())).unwrap();
+        let scouted = next(&mut game);
+        assert_eq!((scouted[0]["cmd"].as_str(), scouted[0]["locations"].as_array().map(|a| a.len())), (Some("LocationInfo"), Some(1)), "{scouted:?}");
+
         // chat typed in the companion window goes out over the game's connection
         feed.say("from the companion");
         let relayed = next(&mut game);
@@ -326,6 +419,49 @@ mod tests {
         // and a second start works on the same proxy
         let mut again = game_client(proxy.port);
         assert_eq!(next(&mut again)[0]["cmd"], "RoomInfo");
+    }
+
+    #[test]
+    fn open_companion_window_gets_data_before_the_game_runs() {
+        let (server_port, logins) = fake_server(item_send());
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target { host: "127.0.0.1".into(), port: server_port, slot: "Justin".into(), password: "pw".into() };
+        let proxy = Proxy::start(target, 0, tmp.path().to_path_buf()).unwrap();
+        let feed = proxy.feed();
+        // nobody is looking: no login at all
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(logins.lock().unwrap().is_empty());
+        assert_eq!(feed.state().status, Status::Waiting);
+
+        // a companion window opens: Kastrel logs in as a viewer (no game name)
+        let watch = proxy.watch();
+        let st = wait_until(&feed, "viewer data", |st| st.status == Status::Connected && st.world.len() == 4);
+        assert!(!st.through_game);
+        assert_eq!(logins.lock().unwrap().as_slice(), &[("Justin".to_string(), "pw".to_string(), String::new())]);
+
+        // the game starts: it takes over, the data now comes from its connection
+        let mut game = game_client(proxy.port);
+        assert_eq!(next(&mut game)[0]["cmd"], "RoomInfo");
+        game.send(Message::text(json!([{"cmd": "Connect", "name": "x", "password": "", "game": "Lethal Company", "tags": [], "items_handling": 7}]).to_string())).unwrap();
+        assert_eq!(next(&mut game)[0]["cmd"], "Connected");
+        let st = wait_until(&feed, "game data", |st| st.through_game && st.status == Status::Connected && st.world.len() == 4);
+        assert!(st.through_game);
+        assert_eq!(logins.lock().unwrap().last().unwrap().2, "Lethal Company");
+        assert_eq!(logins.lock().unwrap().len(), 2);
+
+        // the game leaves: the viewer comes back while the window stays open
+        game.close(None).unwrap();
+        drop(game);
+        wait_until(&feed, "viewer again", |st| !st.through_game && st.status == Status::Connected);
+        assert_eq!(logins.lock().unwrap().len(), 3);
+
+        // the window closes: the viewer leaves and stays away
+        drop(watch);
+        std::thread::sleep(Duration::from_millis(900));
+        let n = logins.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(logins.lock().unwrap().len(), n);
+        assert_eq!(n, 3);
     }
 
     #[test]

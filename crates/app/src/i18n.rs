@@ -542,6 +542,7 @@ static DE: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("The \"Install with Mod Manager\" buttons on thunderstore.io open Kastrel once it is set as the handler (Settings, Behaviour).", "Die Buttons „Install with Mod Manager“ auf thunderstore.io öffnen Kastrel, sobald es als Standard festgelegt ist (Einstellungen, Verhalten)."),
         // Archipelago companion window
         ("online", "online"),
+        ("How the Archipelago companion shows up while you play: as a window of its own that opens with the game, or not by itself. A game can choose differently in its own settings.", "Wie der Archipelago-Companion beim Spielen erscheint: als eigenes Fenster, das mit dem Spiel aufgeht, oder gar nicht von selbst. Ein Spiel kann das in seinen eigenen Einstellungen anders festlegen."),
         ("Archipelago", "Archipelago"),
         ("Overlay", "Overlay"),
         ("Window", "Fenster"),

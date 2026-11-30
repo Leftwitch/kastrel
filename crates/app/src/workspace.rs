@@ -1348,6 +1348,9 @@ impl Workspace {
 
     /// Someone died with DeathLink since the last look: show it in the corner of the game.
     fn note_deaths(&mut self, cx: &mut Context<Self>) {
+        if !crate::archipelago::OVERLAY_AVAILABLE {
+            return;
+        }
         let Some(proxy) = &self.proxy else { return };
         let (total, latest) = proxy.feed().deaths();
         // another proxy (another profile): what it saw before does not count as new

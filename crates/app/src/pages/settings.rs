@@ -115,13 +115,20 @@ impl Workspace {
             CompanionForm::Window => tr("Window"),
             CompanionForm::Off => tr("Off"),
         };
-        let forms = [CompanionForm::Overlay, CompanionForm::Window, CompanionForm::Off];
+        // the overlay (and with it its key and the DeathLink notes) exists on Windows only
+        let overlay = crate::archipelago::OVERLAY_AVAILABLE;
+        let shown = |f: CompanionForm| if f == CompanionForm::Overlay && !overlay { CompanionForm::Window } else { f };
+        let forms: Vec<CompanionForm> = [CompanionForm::Overlay, CompanionForm::Window, CompanionForm::Off].into_iter().filter(|f| overlay || *f != CompanionForm::Overlay).collect();
         // ---- app-wide
-        let app_form = CompanionForm::from_name(&self.settings.companion_form);
+        let app_form = shown(CompanionForm::from_name(&self.settings.companion_form));
         v.push(Entry {
             cat: Category::Archipelago,
             title: tr("Companion while playing").into(),
-            desc: tr("How the Archipelago companion shows up while you play: as an overlay over the game, called up with the key below, as a window of its own that opens with the game, or not by itself. A game can choose differently in its own settings.").into(),
+            desc: if overlay {
+                tr("How the Archipelago companion shows up while you play: as an overlay over the game, called up with the key below, as a window of its own that opens with the game, or not by itself. A game can choose differently in its own settings.").into()
+            } else {
+                tr("How the Archipelago companion shows up while you play: as a window of its own that opens with the game, or not by itself. A game can choose differently in its own settings.").into()
+            },
             control: segments("ap-form", &p, forms.iter().map(|f| {
                 let f = *f;
                 (form_name(f).to_string(), app_form == f, Box::new(move |this: &mut Workspace, _: &mut Context<Workspace>| {
@@ -131,38 +138,40 @@ impl Workspace {
                 }) as Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)
             }).collect(), cx).into_any_element(),
         });
-        let app_key = self.settings.overlay.hotkey.clone();
-        v.push(Entry {
-            cat: Category::Archipelago,
-            title: tr("Overlay key").into(),
-            desc: match (&self.overlay_key_error, self.overlay_key_recording) {
-                (Some(e), _) => e.clone(),
-                _ => tr("Shows and hides the overlay over a running game. Click the key and press another combination to change it. Works when the game runs in a window or borderless fullscreen, not in exclusive fullscreen.").into(),
-            },
-            control: self.key_recorder(KeyScope::App, app_key, cx).into_any_element(),
-        });
-        v.push(Entry {
-            cat: Category::Archipelago,
-            title: tr("DeathLink notes").into(),
-            desc: tr("When someone in the Archipelago room dies with DeathLink, a short note shows who it was, in the bottom left corner of the game. It needs DeathLink to be on in your game.").into(),
-            control: Switch::new("deathlink-sw").checked(self.settings.deathlink_notes).on_click(cx.listener(|this, c: &bool, _, cx| {
-                this.settings.deathlink_notes = *c;
-                this.save_settings();
-                cx.notify()
-            })).into_any_element(),
-        });
+        if overlay {
+            let app_key = self.settings.overlay.hotkey.clone();
+            v.push(Entry {
+                cat: Category::Archipelago,
+                title: tr("Overlay key").into(),
+                desc: match (&self.overlay_key_error, self.overlay_key_recording) {
+                    (Some(e), _) => e.clone(),
+                    _ => tr("Shows and hides the overlay over a running game. Click the key and press another combination to change it. Works when the game runs in a window or borderless fullscreen, not in exclusive fullscreen.").into(),
+                },
+                control: self.key_recorder(KeyScope::App, app_key, cx).into_any_element(),
+            });
+            v.push(Entry {
+                cat: Category::Archipelago,
+                title: tr("DeathLink notes").into(),
+                desc: tr("When someone in the Archipelago room dies with DeathLink, a short note shows who it was, in the bottom left corner of the game. It needs DeathLink to be on in your game.").into(),
+                control: Switch::new("deathlink-sw").checked(self.settings.deathlink_notes).on_click(cx.listener(|this, c: &bool, _, cx| {
+                    this.settings.deathlink_notes = *c;
+                    this.save_settings();
+                    cx.notify()
+                })).into_any_element(),
+            });
+        }
         // ---- the current game, where it has Archipelago support
         if self.game.is_none() || self.ap_recipe().is_none() {
             return v;
         }
         let like_app = |what: &str| format!("{} ({what})", tr("As the app"));
-        let game_form = self.game_settings.companion_form.as_deref().map(CompanionForm::from_name);
+        let game_form = self.game_settings.companion_form.as_deref().map(|n| shown(CompanionForm::from_name(n)));
         let mut items: Vec<(String, bool, Box<dyn Fn(&mut Workspace, &mut Context<Workspace>)>)> = vec![(like_app(form_name(app_form)), game_form.is_none(), Box::new(|this: &mut Workspace, _: &mut Context<Workspace>| {
             this.game_settings.companion_form = None;
             this.save_game_settings();
             this.register_overlay_key();
         }))];
-        for f in forms {
+        for f in forms.iter().copied() {
             items.push((form_name(f).to_string(), game_form == Some(f), Box::new(move |this: &mut Workspace, _: &mut Context<Workspace>| {
                 this.game_settings.companion_form = Some(f.name().into());
                 this.save_game_settings();
@@ -175,6 +184,9 @@ impl Workspace {
             desc: tr("For this game only. \"As the app\" follows the app's Archipelago settings.").into(),
             control: segments("ap-game-form", &p, items, cx).into_any_element(),
         });
+        if !overlay {
+            return v;
+        }
         let own_key = self.game_settings.overlay_hotkey.clone();
         let shown_key = self.overlay_hotkey();
         v.push(Entry {

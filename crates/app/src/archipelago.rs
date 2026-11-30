@@ -634,6 +634,10 @@ fn dialog_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
 
 // ====================================================================== overlay
 
+/// The overlay and the DeathLink notes are windows that sit on the game through Win32: they
+/// are offered on Windows only. Elsewhere the companion opens as a window.
+pub const OVERLAY_AVAILABLE: bool = cfg!(windows);
+
 /// Where a new overlay key goes: the app's default, or the current game's own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyScope {
@@ -645,7 +649,9 @@ impl Workspace {
     /// How the companion shows up while the current game is played: the game's own setting,
     /// else the app's.
     pub fn companion_form(&self) -> CompanionForm {
-        CompanionForm::from_name(self.game_settings.companion_form.as_deref().unwrap_or(&self.settings.companion_form))
+        let form = CompanionForm::from_name(self.game_settings.companion_form.as_deref().unwrap_or(&self.settings.companion_form));
+        // the overlay exists on Windows only; elsewhere the window takes its place
+        if form == CompanionForm::Overlay && !OVERLAY_AVAILABLE { CompanionForm::Window } else { form }
     }
 
     /// The key that calls up the overlay for the current game.

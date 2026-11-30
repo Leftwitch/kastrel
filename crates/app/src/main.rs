@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archipelago;
 mod dialogs;
 mod i18n;
 mod images;
@@ -77,7 +78,7 @@ fn main() {
         let transparent = settings.transparency;
         let dark = settings.dark_theme;
         let args2 = args.clone();
-        let (_, ws) = gpui_kit::open_window(opts, cx, move |window, cx| {
+        let (main_window, ws) = gpui_kit::open_window(opts, cx, move |window, cx| {
             window.on_next_frame(move |w, _| {
                 platform_win::apply_backdrop(w, if transparent { platform_win::Backdrop::Acrylic } else { platform_win::Backdrop::Mica }, dark)
             });
@@ -85,8 +86,9 @@ fn main() {
         })
         .expect("failed to open window");
         let _ = ws;
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // the companion window may still be open: closing the main window ends the app anyway
+        cx.on_window_closed(move |cx, _| {
+            if !cx.windows().contains(&main_window) {
                 cx.quit();
             }
         })

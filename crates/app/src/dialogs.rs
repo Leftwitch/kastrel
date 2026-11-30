@@ -593,8 +593,10 @@ pub fn review_unlinked(ws: Entity<Workspace>, name: String, window: &mut Window,
 pub fn profile_name(ws: Entity<Workspace>, old: Option<String>, window: &mut Window, cx: &mut App) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Profile name")).default_value(old.clone().unwrap_or_default()));
     let emoji: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let archipelago = Rc::new(std::cell::Cell::new(false));
     let submit: Rc<dyn Fn(&mut Window, &mut App)> = {
         let (ws, input, old, emoji) = (ws.clone(), input.clone(), old.clone(), emoji.clone());
+        let archipelago = archipelago.clone();
         Rc::new(move |window: &mut Window, cx: &mut App| {
             let chosen_emoji = emoji.borrow().clone();
             let existing: Vec<String> = ws.read(cx).profiles.iter().filter(|p| Some(*p) != old.as_ref()).cloned().collect();
@@ -612,6 +614,11 @@ pub fn profile_name(ws: Entity<Workspace>, old: Option<String>, window: &mut Win
                                 this.record(UndoAction::ProfileCreate { game: this.sid(), name: n.clone() });
                                 this.refresh_profiles();
                                 this.select_profile(&n, cx);
+                                if archipelago.get() {
+                                    let ap = kastrel_core::archipelago::ApProfile { enabled: true, ..Default::default() };
+                                    this.save_ap(ap, cx);
+                                    crate::archipelago::dialog(cx.entity(), window, cx);
+                                }
                             }
                             Err(e) => this.error(e),
                         },
@@ -670,7 +677,12 @@ pub fn profile_name(ws: Entity<Workspace>, old: Option<String>, window: &mut Win
                     }))
                     .when(old.is_none(), |d| {
                         let e = emoji.clone();
-                        d.child(div().pt_2().text_xs().text_color(p.muted).child(tr("Emoji (optional)")))
+                        let a = archipelago.clone();
+                        d.child(div().pt_1().child(Checkbox::new("pn-ap").label(tr("Archipelago profile (multiworld randomizer)")).checked(archipelago.get()).on_click(move |c, window, _| {
+                            a.set(*c);
+                            window.refresh()
+                        })))
+                        .child(div().pt_2().text_xs().text_color(p.muted).child(tr("Emoji (optional)")))
                             .child(emoji_grid(&p, emoji.borrow().clone(), Rc::new(move |v, window, _| {
                                 *e.borrow_mut() = v;
                                 window.refresh()
@@ -962,6 +974,62 @@ pub fn share(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |d, _, cx| {
         let p = pal(cx, &ws);
         let w = ws.read(cx);
+        // Archipelago profiles can hand their connection to the receiver
+        let ap_section: Option<AnyElement> = (w.ap.enabled && w.ap.is_complete()).then(|| {
+            use kastrel_core::archipelago::Role;
+            let o = w.ap_share;
+            let (w1, w2, w3, w4) = (ws.clone(), ws.clone(), ws.clone(), ws.clone());
+            let role_btn = |id: &'static str, label: &'static str, selected: bool| {
+                div()
+                    .id(id)
+                    .flex_1()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if selected { p.accent } else { p.border })
+                    .bg(if selected { p.accent_soft } else { p.surface })
+                    .hover(|s| s.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_center()
+                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(label)
+            };
+            card(&p)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
+                .child(div().flex().items_center().gap_2().child(icon(IconName::Globe).size_4().text_color(p.accent)).child(div().font_weight(FontWeight::SEMIBOLD).child("Archipelago")))
+                .child(Checkbox::new("share-ap").label(tr("Send the Archipelago connection along (server and slot)")).checked(o.include).on_click(move |c, window, cx| {
+                    w1.update(cx, |this, _| this.ap_share.include = *c);
+                    window.refresh()
+                }))
+                .when(o.include, |d| {
+                    d.child(Checkbox::new("share-ap-pw").label(tr("Include the password")).checked(o.password).on_click(move |c, window, cx| {
+                        w2.update(cx, |this, _| this.ap_share.password = *c);
+                        window.refresh()
+                    }))
+                    .child(div().pt_1().text_xs().text_color(p.muted).child(tr("The receiver will")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(role_btn("share-ap-join", tr("join my lobby"), o.role == Role::Join).on_click(move |_, window, cx| {
+                                w3.update(cx, |this, _| this.ap_share.role = Role::Join);
+                                window.refresh()
+                            }))
+                            .child(role_btn("share-ap-host", tr("host the lobby"), o.role == Role::Host).on_click(move |_, window, cx| {
+                                w4.update(cx, |this, _| this.ap_share.role = Role::Host);
+                                window.refresh()
+                            })),
+                    )
+                    .child(div().text_xs().text_color(p.dim).child(tr("Anyone who has the code or the file can read what you send along.")))
+                })
+                .into_any_element()
+        });
         let empty = w.mods.is_empty();
         let has_extras = w.meta.emoji.is_some() || w.meta.icon.is_some() || w.meta.banner.is_some();
         let profile = w.profile.clone();
@@ -991,6 +1059,7 @@ pub fn share(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
                     .flex_col()
                     .gap_2()
                     .when(empty, |d| d.child(banner(&p, p.warning, IconName::TriangleAlert).child(tr("The profile must contain at least one mod to export it as a code."))))
+                    .children(ap_section)
                     .child(
                         option(
                             "share-code",

@@ -1,3 +1,9 @@
 /target
 *.png.tmp
 installer/kastrel.ico
+
+# bridge plugin build output
+/bridge/bin
+/bridge/obj
+/bridge/tests/bin
+/bridge/tests/obj

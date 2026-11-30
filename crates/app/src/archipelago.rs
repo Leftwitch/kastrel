@@ -1,0 +1,1049 @@
+//! Archipelago: the profile's connection dialog and the companion window.
+use crate::i18n::tr;
+use crate::state::Msg;
+use crate::theme::Palette;
+use crate::widgets::*;
+use crate::workspace::Workspace;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::{Sizable, TitleBar, WindowExt};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use kastrel_core::archipelago::client::{self, Feed, HintView, LogLine, PartKind, Session, State, Status, Target};
+use kastrel_core::archipelago::proxy::{self, Proxy};
+use kastrel_core::archipelago::{self as ap, ApProfile, Delivery, Recipes, Role};
+use kastrel_core::Error;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+// ====================================================================== checking a room
+
+/// Result of "Check connection" in the dialog.
+#[derive(Clone, Debug)]
+pub struct CheckOutcome {
+    pub host: String,
+    pub port: u16,
+    /// (slot name, game). Empty if the server did not reveal the players.
+    pub players: Vec<(String, String)>,
+    pub password_required: bool,
+    pub logged_in: bool,
+    pub from_link: bool,
+}
+
+/// Choices in the share dialog for an Archipelago profile.
+#[derive(Clone, Copy)]
+pub struct ShareOptions {
+    /// Send the connection along at all.
+    pub include: bool,
+    pub password: bool,
+    /// What the receiver will be.
+    pub role: Role,
+}
+
+impl Default for ShareOptions {
+    fn default() -> Self {
+        Self { include: true, password: true, role: Role::Join }
+    }
+}
+
+#[derive(Default)]
+pub struct ApCheck {
+    pub running: bool,
+    pub outcome: Option<Result<CheckOutcome, Error>>,
+}
+
+fn run_check(address: &str, slot: &str, password: &str) -> Result<CheckOutcome, Error> {
+    if client::parse_room_link(address).is_some() {
+        let room = client::fetch_room(address)?;
+        if room.port == 0 {
+            return Err(Error::new("The room is not running", "The room page reports no port. Open the room page once to start the room."));
+        }
+        let password_required = client::probe(&Target { host: room.host.clone(), port: room.port, slot: String::new(), password: String::new() }).map(|p| p.password_required).unwrap_or(false);
+        return Ok(CheckOutcome { host: room.host, port: room.port, players: room.players, password_required, logged_in: false, from_link: true });
+    }
+    let (host, port) = ap::parse_address(address).filter(|(_, p)| *p != 0).ok_or_else(|| Error::new("Invalid address", "Enter the server as host:port or paste the room link."))?;
+    let p = client::probe(&Target { host: host.clone(), port, slot: slot.trim().to_string(), password: password.to_string() })?;
+    Ok(CheckOutcome { host, port, players: p.players.into_iter().map(|x| (x.name, x.game)).collect(), password_required: p.password_required, logged_in: p.logged_in, from_link: false })
+}
+
+/// Core errors are English; the ones a player runs into here get a translated summary.
+fn error_text(e: &Error) -> String {
+    match e.title.as_str() {
+        "Unknown slot name" => tr("No player with this name exists in this multiworld. The name must match the player yaml exactly.").into(),
+        "Wrong password" => tr("The server did not accept the password.").into(),
+        "Invalid address" => tr("Enter the server as host:port, for example archipelago.gg:38281, or paste the room link.").into(),
+        "The room is not running" => tr("The room is not running. Open the room page in the browser once to start it.").into(),
+        "Could not reach the Archipelago server" => format!("{} ({})", tr("The server is not reachable. Check the address and port, and that the room is still running."), e.message),
+        _ => format!("{}: {}", e.title, e.message),
+    }
+}
+
+impl Workspace {
+    pub fn load_ap(&mut self) {
+        self.ap = if self.game.is_some() { ap::load(&self.profile_dir()) } else { ApProfile::default() };
+        self.ensure_proxy();
+    }
+
+    /// Have the local proxy running for the current profile if its game connects on this
+    /// computer. The game is pointed at the proxy, which logs in at the real server with the
+    /// profile's slot and password and lets Kastrel read along, so the slot has one connection.
+    pub fn ensure_proxy(&mut self) {
+        let Some(game) = self.game.clone() else { return };
+        let recipes = Recipes::current();
+        let wanted = ap::connects_here(&game, &self.ap, &recipes);
+        if let Some(p) = &self.proxy {
+            let same = wanted && p.target == Target::of(&self.ap) && p.port == self.ap.proxy_port;
+            // a game that is running keeps its connection, whatever is selected in Kastrel now
+            if same || p.game_connected() || self.running.is_some() {
+                return;
+            }
+            self.proxy = None;
+        }
+        if !wanted {
+            return;
+        }
+        let cache = self.paths.archipelago_packages();
+        let target = Target::of(&self.ap);
+        // the profile's own port; a new one the first time or if something else took it
+        let fixed = self.ap.proxy_port;
+        let started = match (fixed != 0).then(|| Proxy::start(target.clone(), fixed, cache.clone())) {
+            Some(Ok(p)) => Ok(p),
+            _ => Proxy::start(target, 0, cache),
+        };
+        match started {
+            Ok(p) => {
+                if p.port != self.ap.proxy_port {
+                    self.ap.proxy_port = p.port;
+                    let dir = self.profile_dir();
+                    let _ = ap::save(&dir, &self.ap);
+                    let _ = ap::prepare_launch(&dir, &game, &self.ap, &recipes);
+                }
+                self.proxy = Some(p);
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub fn ap_recipe(&self) -> Option<ap::Recipe> {
+        let g = self.game.as_ref()?;
+        Recipes::current().for_game(g).cloned()
+    }
+
+    /// The game's Archipelago mod, if a recipe names one that Thunderstore has and the profile lacks.
+    pub fn ap_mod_missing(&self) -> Option<String> {
+        let r = self.ap_recipe()?;
+        let listed = self.packages().is_some_and(|l| l.get(&r.package).is_some());
+        (listed && !self.mods.iter().any(|m| m.name == r.package)).then_some(r.package)
+    }
+
+    /// Mods that belong to the Archipelago setup of the current profile: the game's Archipelago
+    /// mod and everything it depends on. They are shown as their own group and cannot be
+    /// disabled or uninstalled while the profile is an Archipelago profile.
+    pub fn ap_locked_mods(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        if !self.ap.enabled {
+            return out;
+        }
+        let (Some(r), Some(game)) = (self.ap_recipe(), self.game.as_ref()) else { return out };
+        if let Some(m) = self.mods.iter().find(|m| m.name == r.package) {
+            out.insert(m.name.clone());
+            out.extend(kastrel_core::deps::dependencies(m, &self.mods).into_iter().filter(|d| !self.eco.is_modloader(game, &d.name)).map(|d| d.name.clone()));
+        }
+        out
+    }
+
+    /// The bridge plugin is in use for the current profile (Kastrel puts it there itself).
+    pub fn ap_bridge_active(&self) -> bool {
+        let Some(game) = self.game.as_ref() else { return false };
+        self.ap.enabled && self.ap.is_complete() && ap::delivery(game, &self.ap, &Recipes::current()) == Delivery::Automatic
+    }
+
+    /// What the share dialog's choices mean for the export of the current profile.
+    pub fn ap_share_for_export(&self) -> Option<ap::Share> {
+        (self.ap.enabled && self.ap.is_complete() && self.ap_share.include).then(|| ap::Share { password: self.ap_share.password, role: self.ap_share.role })
+    }
+
+    /// Store the profile's Archipelago settings and bring the profile's files in line with them.
+    /// An Archipelago profile without the game's Archipelago mod makes no sense, so that is
+    /// installed along with it.
+    pub fn save_ap(&mut self, new: ApProfile, cx: &mut Context<Self>) {
+        if new.enabled {
+            if let Some(pkg) = self.ap_mod_missing() {
+                // not while an earlier save is still installing it
+                let busy = self.jobs.iter().any(|j| j.active() && j.profile == self.profile && j.combos.iter().any(|c| c.package.full_name == pkg));
+                if !busy {
+                    self.install_package(&pkg, None, cx);
+                }
+            }
+        }
+        let dir = self.profile_dir();
+        if let Err(e) = ap::save(&dir, &new) {
+            self.error(e);
+        }
+        self.ap = new;
+        self.ensure_proxy();
+        if let Some(g) = self.game.clone() {
+            if let Err(e) = ap::prepare_launch(&dir, &g, &self.ap, &Recipes::current()) {
+                self.error(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Called from the UI tick: run the automatic look at an address once typing has paused.
+    pub fn poll_ap_autocheck(&mut self) {
+        if self.ap_autocheck.as_ref().is_some_and(|(t, ..)| t.elapsed() > Duration::from_millis(900)) && !self.ap_check.running {
+            if let Some((_, address, slot, password)) = self.ap_autocheck.take() {
+                self.check_archipelago(address, slot, password);
+                self.needs_refresh = true;
+            }
+        }
+    }
+
+    pub fn check_archipelago(&mut self, address: String, slot: String, password: String) {
+        self.ap_autocheck = None;
+        self.ap_check = ApCheck { running: true, outcome: self.ap_check.outcome.take() };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::ApChecked(run_check(&address, &slot, &password)));
+        });
+    }
+
+    pub fn on_ap_checked(&mut self, mut result: Result<CheckOutcome, Error>) {
+        if let (Ok(new), Some(Ok(old))) = (&mut result, &self.ap_check.outcome) {
+            if new.players.is_empty() && old.host == new.host && old.port == new.port {
+                new.players = old.players.clone();
+            }
+        }
+        self.ap_check = ApCheck { running: false, outcome: Some(result) };
+        self.needs_refresh = true;
+    }
+
+    /// Open the companion window for the current profile (replacing an open one).
+    pub fn open_companion(&mut self, cx: &mut Context<Self>) {
+        let Some(game) = self.game.clone() else { return };
+        if !self.ap.is_complete() {
+            self.toast(tr("Enter the Archipelago connection first."));
+            return;
+        }
+        if let Some(old) = self.companion.take() {
+            let _ = old.update(cx, |_, window, _| window.remove_window());
+        }
+        let target = Target::of(&self.ap);
+        let cache = self.paths.archipelago_packages();
+        self.ensure_proxy();
+        // the game's own connection where there is one, otherwise a viewer login
+        let through_proxy = self.proxy.as_ref().filter(|p| p.target == target).map(|p| (p.feed(), p.port));
+        let pal = self.pal;
+        let (transparent, dark) = (self.settings.transparency, self.settings.dark_theme);
+        let title = format!("{} · {}", game.display_name, self.profile);
+        let mut opts = TitleBar::window_options();
+        opts.window_background = WindowBackgroundAppearance::MicaBackdrop;
+        if let Some(t) = opts.titlebar.as_mut() {
+            t.title = Some(format!("Archipelago · {title}").into());
+        }
+        opts.window_min_size = Some(size(px(380.), px(420.)));
+        opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(None, size(px(500.), px(760.)), cx)));
+        let opened = gpui_kit::open_window(opts, cx, move |window, cx| {
+            window.on_next_frame(move |w, _| {
+                crate::platform_win::apply_backdrop(w, if transparent { crate::platform_win::Backdrop::Acrylic } else { crate::platform_win::Backdrop::Mica }, dark)
+            });
+            cx.new(|cx| Companion::new(target, cache, through_proxy, pal, title, window, cx))
+        });
+        match opened {
+            Ok((handle, _)) => self.companion = Some(handle),
+            Err(e) => self.error(Error::new("Could not open the companion window", e.to_string())),
+        }
+    }
+}
+
+// ====================================================================== dialog
+
+fn field_label(p: &Palette, text: &'static str) -> Div {
+    div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(text)
+}
+
+fn choice(id: &'static str, p: &Palette, selected: bool, ic: IconName, title: &'static str, body: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if selected { p.accent } else { p.border })
+        .bg(if selected { p.accent_soft } else { p.surface })
+        .hover(|s| s.bg(p.surface_hover))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().flex().items_center().gap_2().child(icon(ic).size_4().text_color(if selected { p.accent } else { p.muted })).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title)))
+        .child(div().text_xs().text_color(p.muted).child(body))
+}
+
+/// Archipelago settings of the current profile.
+pub fn dialog(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| dialog_now(ws, window, cx));
+}
+
+fn dialog_now(ws: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let saved = ws.read(cx).ap.clone();
+    let saved_server = (saved.host.clone(), saved.port);
+    // nothing entered yet: start from what the game's Archipelago mod already has in its config
+    let mut cur = saved.clone();
+    if !cur.has_server() && cur.slot.is_empty() {
+        let w = ws.read(cx);
+        if let Some(found) = w.ap_recipe().and_then(|r| ap::read_mod_config(&w.profile_dir(), &r)) {
+            cur = ApProfile { host: found.host, port: found.port, slot: found.slot, password: found.password, ..cur };
+        }
+    }
+    if cur.proxy_port == 0 {
+        cur.proxy_port = proxy::free_port().unwrap_or(0);
+    }
+    let address = cx.new(|cx| InputState::new(window, cx).placeholder(tr("archipelago.gg:38281 or room link")).default_value(cur.address()));
+    let slot = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Slot name")).default_value(cur.slot.clone()));
+    let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Password (if the room has one)")).masked(true).default_value(cur.password.clone()));
+    let form = Rc::new(RefCell::new(cur));
+    // the player chose to type the slot name although a list is known
+    let manual = Rc::new(std::cell::Cell::new(false));
+    ws.update(cx, |this, _| {
+        this.ap_check = ApCheck::default();
+        this.ap_autocheck = None;
+    });
+    // Look at the room without a button press once typing pauses: a room link or an address
+    // shows whether it is reachable, address plus slot name fetches the players.
+    let schedule: Rc<dyn Fn(&mut App)> = {
+        let (ws, form, address, slot, password) = (ws.clone(), form.clone(), address.clone(), slot.clone(), password.clone());
+        Rc::new(move |cx: &mut App| {
+            let text = address.read(cx).value().to_string();
+            let usable = form.borrow().enabled && (client::parse_room_link(&text).is_some() || ap::parse_address(&text).is_some_and(|(_, port)| port != 0));
+            let (s, pw) = (slot.read(cx).value().to_string(), password.read(cx).value().to_string());
+            // Every login shows up in the multiworld chat as someone joining and leaving, so
+            // there is none while the room's players are known and the slot is one of them.
+            let known = {
+                let w = ws.read(cx);
+                let f = form.borrow();
+                let here = ap::parse_address(&text);
+                let from_check = matches!(&w.ap_check.outcome, Some(Ok(o)) if here == Some((o.host.clone(), o.port)) && o.players.iter().any(|(n, _)| *n == s.trim()));
+                let remembered = here == Some((f.host.clone(), f.port)) && f.known_slots.iter().any(|(n, _)| *n == s.trim());
+                from_check || remembered
+            };
+            ws.update(cx, |this, _| this.ap_autocheck = (usable && !known).then(|| (std::time::Instant::now(), text, s, pw)));
+        })
+    };
+    for i in [&address, &slot, &password] {
+        let schedule = schedule.clone();
+        window
+            .subscribe(i, cx, move |_, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    schedule(cx);
+                }
+                window.refresh()
+            })
+            .detach();
+    }
+    if form.borrow().known_slots.is_empty() {
+        schedule(cx);
+    }
+    // the settings as currently entered, or None while the address is unusable
+    let collect: Rc<dyn Fn(&App) -> Option<ApProfile>> = {
+        let (form, address, slot, password) = (form.clone(), address.clone(), slot.clone(), password.clone());
+        let ws = ws.clone();
+        Rc::new(move |cx: &App| {
+            let mut out = form.borrow().clone();
+            let addr = address.read(cx).value().to_string();
+            if addr.trim().is_empty() {
+                out.host.clear();
+                out.port = 0;
+            } else {
+                let (h, p) = ap::parse_address(&addr).filter(|_| client::parse_room_link(&addr).is_none())?;
+                out.host = h;
+                out.port = p;
+            }
+            out.slot = slot.read(cx).value().trim().to_string();
+            out.password = password.read(cx).value().to_string();
+            // the room's players: from the last check, else what was remembered for this server
+            match &ws.read(cx).ap_check.outcome {
+                Some(Ok(o)) if !o.players.is_empty() && o.host == out.host && o.port == out.port => out.known_slots = o.players.clone(),
+                _ if (out.host.clone(), out.port) != saved_server => out.known_slots.clear(),
+                _ => {}
+            }
+            Some(out)
+        })
+    };
+    window.open_dialog(cx, move |d, window, cx| {
+        let w = ws.read(cx);
+        let p = w.pal;
+        let f = form.borrow().clone();
+        let recipe = w.ap_recipe();
+        let game = w.game.clone();
+        let running = w.ap_check.running;
+        let outcome = w.ap_check.outcome.clone();
+        let mod_missing = w.ap_mod_missing().is_some();
+        let entered = collect(cx);
+        let max_h = (f32::from(window.viewport_size().height) - 240.).max(240.);
+        let address_empty = address.read(cx).value().trim().is_empty();
+
+        // a checked room link turns into its address
+        if let Some(Ok(o)) = &outcome {
+            if o.from_link && client::parse_room_link(&address.read(cx).value()).is_some() {
+                let text = format!("{}:{}", o.host, o.port);
+                address.update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+
+        let mut body = div().flex().flex_col().gap_3().text_sm();
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("Archipelago profile")))
+                        .child(div().text_xs().text_color(p.muted).child(tr("This profile plays in an Archipelago multiworld. When you share the profile, you decide whether the connection goes along."))),
+                )
+                .child(div().flex_shrink_0().child(Switch::new("ap-on").checked(f.enabled).on_click({
+                    let (form, schedule) = (form.clone(), schedule.clone());
+                    move |c: &bool, window, cx| {
+                        form.borrow_mut().enabled = *c;
+                        schedule(cx);
+                        window.refresh()
+                    }
+                }))),
+        );
+
+        if f.enabled {
+            if mod_missing {
+                body = body.child(banner(&p, p.info, IconName::Info).child(div().flex_1().min_w_0().child(tr("The Archipelago mod for this game is installed when you save."))));
+            }
+            // The slot is a dropdown as soon as the room's players are known (from a room link,
+            // a successful check, or remembered from last time); until then it has to be typed.
+            let ap_game = recipe.as_ref().map(|r| r.ap_game.clone()).unwrap_or_default();
+            let mut players: Vec<(String, String)> = match (&entered, &outcome) {
+                (Some(e), _) if !e.known_slots.is_empty() => e.known_slots.clone(),
+                (_, Some(Ok(o))) => o.players.clone(),
+                _ => vec![],
+            };
+            players.sort_by_key(|(_, g)| *g != ap_game);
+            let current = slot.read(cx).value().to_string();
+            let slot_field: AnyElement = if players.is_empty() || manual.get() {
+                Input::new(&slot).into_any_element()
+            } else {
+                let (slot2, manual2) = (slot.clone(), manual.clone());
+                let dim = p.dim;
+                let chosen = current.clone();
+                Button::new("ap-slot")
+                    .w_full()
+                    .dropdown_caret(true)
+                    .label(if current.is_empty() { tr("Pick your slot").to_string() } else { current.clone() })
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu.min_w(px(260.)).max_h(px(420.)).scrollable(true);
+                        for (name, g) in &players {
+                            let (slot3, name2) = (slot2.clone(), name.clone());
+                            let (label, game_label) = (name.clone(), g.clone());
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| div().flex().items_center().gap_2().child(div().child(label.clone())).child(div().text_xs().text_color(dim).child(game_label.clone())))
+                                    .checked(*name == chosen)
+                                    .on_click(move |_, window, cx| slot3.update(cx, |s, cx| s.set_value(name2.clone(), window, cx))),
+                            );
+                        }
+                        let manual3 = manual2.clone();
+                        menu.separator().item(PopupMenuItem::new(tr("Type another name…")).icon(IconName::Pencil).on_click(move |_, window, _| {
+                            manual3.set(true);
+                            window.refresh()
+                        }))
+                    })
+                    .into_any_element()
+            };
+            body = body
+                .child(field_label(&p, tr("Server")))
+                .child(Input::new(&address))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap_1().child(field_label(&p, tr("Slot name"))).child(slot_field))
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap_1().child(field_label(&p, tr("Password"))).child(Input::new(&password))),
+                );
+
+            // check + result
+            let (ws2, a2, s2, p2) = (ws.clone(), address.clone(), slot.clone(), password.clone());
+            let status: AnyElement = if running {
+                div().text_xs().text_color(p.muted).child(tr("Checking…")).into_any_element()
+            } else {
+                match &outcome {
+                    None => div().text_xs().text_color(p.dim).child(tr("Paste the room link to pick your slot from a list. With only the address, type your slot name once and check; after that the list is known.")).into_any_element(),
+                    Some(Err(e)) => div().text_xs().text_color(p.danger).child(error_text(e)).into_any_element(),
+                    Some(Ok(o)) => {
+                        let text = if o.logged_in {
+                            format!("{} {}", tr("Login works. Players in this multiworld:"), o.players.len())
+                        } else if !o.players.is_empty() && current.is_empty() {
+                            tr("Room found. Pick your slot.").to_string()
+                        } else if !o.players.is_empty() {
+                            tr("Room found. Check again to test the login.").to_string()
+                        } else if o.password_required {
+                            tr("The server is reachable and needs a password. Enter your slot name to check the login.").to_string()
+                        } else {
+                            tr("The server is reachable. Enter your slot name to check the login.").to_string()
+                        };
+                        div().text_xs().text_color(p.accent).child(text).into_any_element()
+                    }
+                }
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Button::new("ap-check").small().icon(IconName::RefreshCw).label(tr("Check connection")).disabled(running || address_empty).on_click(move |_, window, cx| {
+                        let (a, s, pw) = (a2.read(cx).value().to_string(), s2.read(cx).value().to_string(), p2.read(cx).value().to_string());
+                        ws2.update(cx, |this, _| this.check_archipelago(a, s, pw));
+                        window.refresh()
+                    }))
+                    .child(div().flex_1().min_w_0().child(status)),
+            );
+
+            // who connects
+            let host_only = recipe.as_ref().is_none_or(|r| r.host_only);
+            if host_only {
+                let (f1, f2) = (form.clone(), form.clone());
+                body = body.child(field_label(&p, tr("Who starts the lobby?"))).child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(choice("ap-host", &p, f.role == Role::Host, IconName::Crown, tr("I host"), tr("Your game connects to Archipelago. Your friends just join your lobby.")).on_click(move |_, window, _| {
+                            f1.borrow_mut().role = Role::Host;
+                            window.refresh()
+                        }))
+                        .child(choice("ap-join", &p, f.role == Role::Join, IconName::Users, tr("I join a friend"), tr("The host's game is connected. Yours stays out of it, so nothing is sent twice.")).on_click(move |_, window, _| {
+                            f2.borrow_mut().role = Role::Join;
+                            window.refresh()
+                        })),
+                );
+            }
+
+            // how the data reaches the game
+            if let (Some(g), Some(e)) = (&game, &entered) {
+                let recipes = Recipes::current();
+                let delivery = ap::delivery(g, e, &recipes);
+                let has_bridge = recipe.as_ref().and_then(|r| r.bridge.as_ref()).is_some_and(|b| b.supports(g));
+                let joining = e.role == Role::Join && host_only;
+                let text = match (delivery, recipe.is_some(), joining) {
+                    (_, _, true) => tr("You join a friend, so your game does not connect. The companion window still shows everything."),
+                    (Delivery::Automatic, _, _) => tr("Kastrel connects the game by itself as soon as you host."),
+                    (Delivery::Prefilled, _, _) => tr("The connection menu in the game is already filled in. You only click Connect there."),
+                    (Delivery::Manual, true, _) => tr("Connect in the game yourself, with these values:"),
+                    (Delivery::Manual, false, _) => tr("Kastrel has no recipe for this game yet. Connect in the game as its Archipelago mod describes. The companion window works anyway."),
+                };
+                let mut info = card(&p).p_3().flex().flex_col().gap_2().child(div().flex().items_start().gap_2().child(icon(IconName::Plug).size_4().flex_shrink_0().text_color(p.muted)).child(div().flex_1().text_xs().child(text)));
+                if delivery == Delivery::Manual && !joining && e.is_complete() {
+                    if let Some(r) = &recipe {
+                        for (i, line) in r.manual_lines(&ap::game_side(e)).into_iter().enumerate() {
+                            let copy = line.clone();
+                            info = info.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().px_2().py_1().rounded(px(6.)).bg(p.surface_active).font_family("Consolas").text_xs().child(line))
+                                    .child(Button::new(("ap-copy", i)).ghost().xsmall().icon(IconName::Copy).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))),
+                            );
+                        }
+                    }
+                }
+                if !joining && e.proxy_port != 0 {
+                    info = info.child(div().text_xs().text_color(p.dim).child(format!("{} 127.0.0.1:{}. {}", tr("The game connects through Kastrel at"), e.proxy_port, tr("Kastrel logs in with your slot and password and has to be running while you play."))));
+                }
+                if has_bridge && !joining {
+                    let f3 = form.clone();
+                    info = info.child(Checkbox::new("ap-auto").label(tr("Connect the game automatically")).checked(f.auto_connect).on_click(move |c, window, _| {
+                        f3.borrow_mut().auto_connect = *c;
+                        window.refresh()
+                    }));
+                    if recipe.as_ref().is_some_and(|r| !r.tested) && f.auto_connect {
+                        info = info.child(div().text_xs().text_color(p.dim).child(tr("Automatic connecting for this game is new and not confirmed by players yet. If it does not work, connect in the game as usual.")));
+                    }
+                }
+                body = body.child(info);
+            }
+
+            let f4 = form.clone();
+            body = body.child(Checkbox::new("ap-comp").label(tr("Open the companion window when the game starts")).checked(f.companion_on_launch).on_click(move |c, window, _| {
+                f4.borrow_mut().companion_on_launch = *c;
+                window.refresh()
+            }));
+        }
+
+        let can_save = entered.is_some();
+        let complete = entered.as_ref().is_some_and(|e| e.enabled && e.is_complete());
+        let (ws_save, ws_open) = (ws.clone(), ws.clone());
+        let (c_save, c_open) = (collect.clone(), collect.clone());
+        let mut buttons: Vec<AnyElement> = vec![Button::new("ap-cancel").ghost().label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx)).into_any_element()];
+        if complete {
+            buttons.push(
+                Button::new("ap-open")
+                    .icon(IconName::AppWindow)
+                    .label(tr("Save and open companion"))
+                    .on_click(move |_, window, cx| {
+                        if let Some(new) = c_open(cx) {
+                            window.close_dialog(cx);
+                            ws_open.update(cx, |this, cx| {
+                                this.save_ap(new, cx);
+                                this.open_companion(cx)
+                            });
+                        }
+                    })
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new("ap-save")
+                .primary()
+                .label(tr("Save"))
+                .disabled(!can_save)
+                .on_click(move |_, window, cx| {
+                    if let Some(new) = c_save(cx) {
+                        window.close_dialog(cx);
+                        ws_save.update(cx, |this, cx| this.save_ap(new, cx));
+                    }
+                })
+                .into_any_element(),
+        );
+        d.w(px(580.))
+            .title(div().flex().items_center().gap_2().child(icon(IconName::Globe).size_5().text_color(p.accent)).child("Archipelago"))
+            .child(div().id("ap-dialog-scroll").max_h(px(max_h)).overflow_y_scroll().child(body))
+            .footer(div().flex().justify_end().gap_2().pt_2().children(buttons))
+    });
+}
+
+// ====================================================================== companion window
+
+const LOG_LINES: usize = 400;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Log,
+    Hints,
+    Items,
+    Players,
+}
+
+/// A window next to the game: live log, hints, received items and players of the multiworld.
+pub struct Companion {
+    feed: Feed,
+    /// A viewer login of Kastrel's own, where the game does not connect on this computer.
+    _viewer: Option<Session>,
+    target: Target,
+    /// Port of the local proxy, if the data comes from the game's connection.
+    proxy_port: Option<u16>,
+    pal: Palette,
+    title: String,
+    tab: Tab,
+    only_mine: bool,
+    chat: Entity<InputState>,
+    hint: Entity<InputState>,
+    scroll: ScrollHandle,
+    seen_revision: u64,
+    seen_lines: usize,
+}
+
+fn rgb3(r: u8, g: u8, b: u8) -> Hsla {
+    Rgba { r: r as f32 / 255., g: g as f32 / 255., b: b as f32 / 255., a: 1. }.into()
+}
+
+/// Colours follow the Archipelago clients: progression plum, useful blue, trap salmon, filler cyan.
+fn item_color(p: &Palette, flags: i64) -> Hsla {
+    let pick = |dark: (u8, u8, u8), light: (u8, u8, u8)| if p.dark { rgb3(dark.0, dark.1, dark.2) } else { rgb3(light.0, light.1, light.2) };
+    if flags & 0b001 != 0 {
+        pick((190, 165, 255), (110, 70, 200))
+    } else if flags & 0b100 != 0 {
+        pick((250, 128, 114), (200, 55, 45))
+    } else if flags & 0b010 != 0 {
+        pick((120, 160, 255), (45, 85, 200))
+    } else {
+        pick((90, 215, 225), (0, 125, 145))
+    }
+}
+
+fn part_style(p: &Palette, kind: &PartKind) -> Option<HighlightStyle> {
+    let pick = |dark: (u8, u8, u8), light: (u8, u8, u8)| if p.dark { rgb3(dark.0, dark.1, dark.2) } else { rgb3(light.0, light.1, light.2) };
+    let color = |c: Hsla| HighlightStyle { color: Some(c), ..Default::default() };
+    let bold = |c: Hsla| HighlightStyle { color: Some(c), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+    Some(match kind {
+        PartKind::Text => return None,
+        PartKind::Player { me: true } => bold(p.accent),
+        PartKind::Player { me: false } => bold(pick((238, 200, 90), (150, 105, 0))),
+        PartKind::Item { flags } => bold(item_color(p, *flags)),
+        PartKind::Location => color(pick((100, 225, 150), (20, 125, 70))),
+        PartKind::Entrance => color(pick((120, 180, 245), (40, 100, 190))),
+        PartKind::HintStatus(s) => color(hint_color(p, *s)),
+        PartKind::Color(name) => match name.as_str() {
+            "red" => color(pick((248, 113, 113), (200, 40, 40))),
+            "green" => color(pick((100, 225, 150), (20, 125, 70))),
+            "yellow" => color(pick((238, 200, 90), (150, 105, 0))),
+            "blue" => color(pick((120, 160, 255), (45, 85, 200))),
+            "magenta" => color(pick((230, 140, 240), (160, 50, 170))),
+            "cyan" => color(pick((90, 215, 225), (0, 125, 145))),
+            "bold" => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
+            _ => return None,
+        },
+    })
+}
+
+fn hint_color(p: &Palette, status: i64) -> Hsla {
+    match status {
+        40 => p.accent,
+        30 => item_color(p, 0b001),
+        20 => item_color(p, 0b100),
+        _ => p.muted,
+    }
+}
+
+fn hint_label(status: i64) -> &'static str {
+    match status {
+        40 => tr("Found"),
+        30 => tr("Priority"),
+        20 => tr("Avoid"),
+        10 => tr("Not needed"),
+        _ => "",
+    }
+}
+
+fn player_status(status: i64) -> &'static str {
+    match status {
+        30 => tr("Goal reached"),
+        20 => tr("Playing"),
+        10 => tr("Ready"),
+        5 => tr("Connected"),
+        _ => tr("Offline"),
+    }
+}
+
+impl Companion {
+    pub fn new(target: Target, cache: std::path::PathBuf, through_proxy: Option<(Feed, u16)>, pal: Palette, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let chat = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Message or !command, Enter to send")));
+        let hint = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Item name, Enter to ask for a hint")));
+        cx.subscribe_in(&chat, window, |this, input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let text = input.read(cx).value().trim().to_string();
+                if !text.is_empty() {
+                    this.feed.say(text);
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+            }
+        })
+        .detach();
+        cx.subscribe_in(&hint, window, |this, input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let text = input.read(cx).value().trim().to_string();
+                if !text.is_empty() {
+                    this.feed.say(format!("!hint {text}"));
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.tab = Tab::Log;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let r = this.feed.revision();
+                    if r != this.seen_revision {
+                        this.seen_revision = r;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let (feed, viewer, proxy_port) = match through_proxy {
+            Some((feed, port)) => (feed, None, Some(port)),
+            None => {
+                let s = Session::start(target.clone(), cache);
+                (s.feed(), Some(s), None)
+            }
+        };
+        Self { feed, _viewer: viewer, target, proxy_port, pal, title, tab: Tab::Log, only_mine: false, chat, hint, scroll: ScrollHandle::new(), seen_revision: 0, seen_lines: 0 }
+    }
+
+    fn render_header(&self, st: &State) -> impl IntoElement {
+        let p = self.pal;
+        let (dot, label): (Hsla, String) = match &st.status {
+            Status::Connected => (p.accent, tr("Connected").into()),
+            Status::Waiting => (p.muted, format!("{} (127.0.0.1:{})", tr("Waiting for the game. It connects through Kastrel as soon as you host."), self.proxy_port.unwrap_or(0))),
+            Status::Connecting => (p.warning, tr("Connecting…").into()),
+            Status::Reconnecting(_) => (p.warning, tr("Connection lost, trying again…").into()),
+            Status::Failed(e) => (p.danger, error_text(e)),
+        };
+        let t = &self.target;
+        let pct = if st.locations == 0 { 0. } else { st.checked as f32 / st.locations as f32 };
+        let hint_price = if st.hint_cost > 0 && st.locations > 0 { ((st.hint_cost as f32 / 100.) * st.locations as f32).floor().max(1.) as i64 } else { 0 };
+        div()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(dot))
+                    .child(div().text_base().font_weight(FontWeight::BOLD).truncate().child(t.slot.clone()))
+                    .child(div().flex_1().min_w_0().text_xs().text_color(p.dim).truncate().child(format!("{}:{}", t.host, t.port))),
+            )
+            .child(div().text_xs().text_color(if matches!(st.status, Status::Failed(_)) { p.danger } else { p.muted }).child(label))
+            .when(st.status == Status::Connected, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(div().flex_shrink_0().child(format!("{} {} / {}", tr("Checks"), st.checked, st.locations)))
+                        .child(div().flex_1().h(px(4.)).rounded_full().bg(p.surface_active).child(div().h_full().rounded_full().bg(p.accent).w(relative(pct.clamp(0., 1.)))))
+                        .when(hint_price > 0, |d| d.child(div().flex_shrink_0().child(format!("{} {} / {}", tr("Hint points"), st.hint_points, hint_price)))),
+                )
+            })
+    }
+
+    fn tab_button(&self, id: &'static str, tab: Tab, ic: IconName, label: &'static str, count: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let active = self.tab == tab;
+        div()
+            .id(id)
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_sm()
+            .cursor_pointer()
+            .text_color(if active { p.text } else { p.muted })
+            .when(active, |d| d.bg(p.surface_active).font_weight(FontWeight::SEMIBOLD))
+            .hover(|s| s.bg(p.surface_hover))
+            .child(icon(ic).size_4())
+            .child(label)
+            .when_some(count.filter(|c| *c > 0), |d, c| d.child(div().text_xs().text_color(p.dim).child(c.to_string())))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tab = tab;
+                this.seen_lines = 0;
+                cx.notify()
+            }))
+    }
+
+    fn render_line(&self, i: usize, l: &LogLine) -> impl IntoElement {
+        let p = self.pal;
+        let mut text = String::new();
+        let mut highlights = vec![];
+        for part in &l.parts {
+            let start = text.len();
+            text.push_str(&part.text);
+            if let (Some(style), false) = (part_style(&p, &part.kind), part.text.is_empty()) {
+                highlights.push((start..text.len(), style));
+            }
+        }
+        div()
+            .id(("ap-line", i))
+            .flex()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .when(l.mine, |d| d.bg(p.accent_soft))
+            .child(div().flex_shrink_0().pt(px(1.)).text_xs().text_color(p.dim).child(l.time.format("%H:%M").to_string()))
+            .child(div().flex_1().min_w_0().text_sm().child(StyledText::new(text).with_highlights(highlights)))
+    }
+
+    fn render_log(&mut self, st: &State, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.pal;
+        let lines: Vec<&LogLine> = st.log.iter().filter(|l| !self.only_mine || l.mine).collect();
+        let skip = lines.len().saturating_sub(LOG_LINES);
+        // keep the newest line in view while new ones arrive
+        if lines.len() != self.seen_lines {
+            self.seen_lines = lines.len();
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+        }
+        let only_mine = self.only_mine;
+        let list: AnyElement = if lines.is_empty() {
+            empty_state(&p, IconName::ScrollText, tr("Nothing yet"), tr("Found items, hints and chat of the multiworld appear here while you play.")).into_any_element()
+        } else {
+            div().p_2().flex().flex_col().gap_0p5().children(lines[skip..].iter().enumerate().map(|(i, l)| self.render_line(i, l))).into_any_element()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_3().pt_2().flex().items_center().child(Checkbox::new("ap-mine").label(tr("Only what concerns me")).checked(only_mine).on_click(cx.listener(|this, c: &bool, _, cx| {
+                    this.only_mine = *c;
+                    this.seen_lines = 0;
+                    cx.notify()
+                }))),
+            )
+            .child(div().flex_1().min_h_0().relative().child(div().id("ap-log").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(list)).child(vbar(&self.scroll)))
+            .child(div().p_3().border_t_1().border_color(p.border).child(Input::new(&self.chat)))
+            .into_any_element()
+    }
+
+    fn hint_row(&self, i: usize, h: &HintView, section: &'static str) -> impl IntoElement {
+        let p = self.pal;
+        let (who, place) = if h.for_me { (format!("{} {}", tr("in the world of"), h.finding), h.location.clone()) } else { (format!("{} {}", tr("for"), h.receiving), h.location.clone()) };
+        card(&p)
+            .id((section, i))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(h.found, |d| d.opacity(0.55))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(item_color(&p, h.flags)).child(h.item.clone()))
+                    .when(!hint_label(h.status).is_empty(), |d| d.child(tag(hint_label(h.status), hint_color(&p, h.status)))),
+            )
+            .child(div().text_xs().text_color(p.muted).child(who))
+            .child(div().flex().items_center().gap_1p5().text_xs().text_color(p.muted).child(icon(IconName::MapPin).size_3().flex_shrink_0()).child(div().flex_1().min_w_0().child(if h.entrance.is_empty() { place } else { format!("{place} ({})", h.entrance) })))
+    }
+
+    fn render_hints(&mut self, st: &State) -> AnyElement {
+        let p = self.pal;
+        let waiting: Vec<&HintView> = st.hints.iter().filter(|h| h.for_me && !h.found).collect();
+        let owed: Vec<&HintView> = st.hints.iter().filter(|h| h.in_my_world && !h.for_me && !h.found).collect();
+        let done: Vec<&HintView> = st.hints.iter().filter(|h| h.found).collect();
+        let mut col = div().p_3().flex().flex_col().gap_2();
+        col = col.child(Input::new(&self.hint));
+        if st.hints.is_empty() {
+            col = col.child(empty_state(&p, IconName::Lightbulb, tr("No hints yet"), tr("Hints tell you where an item lies. Ask for one above, it costs hint points.")));
+        }
+        if !waiting.is_empty() {
+            col = col.child(section_label(&p, tr("I am waiting for")).pt_2()).children(waiting.iter().enumerate().map(|(i, h)| self.hint_row(i, h, "hint-w")));
+        }
+        if !owed.is_empty() {
+            col = col.child(section_label(&p, tr("Others are waiting for me")).pt_2()).children(owed.iter().enumerate().map(|(i, h)| self.hint_row(i, h, "hint-o")));
+        }
+        if !done.is_empty() {
+            col = col.child(section_label(&p, tr("Done")).pt_2()).children(done.iter().enumerate().map(|(i, h)| self.hint_row(i, h, "hint-d")));
+        }
+        div().id("ap-hints").size_full().overflow_y_scroll().child(col).into_any_element()
+    }
+
+    fn render_items(&mut self, st: &State) -> AnyElement {
+        let p = self.pal;
+        if st.items.is_empty() {
+            return empty_state(&p, IconName::Gift, tr("No items yet"), tr("Everything the multiworld sends you is listed here, newest first.")).into_any_element();
+        }
+        let rows = st.items.iter().enumerate().rev().take(600).map(|(i, it)| {
+            div()
+                .id(("ap-item", i))
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .hover(|s| s.bg(p.surface_hover))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(item_color(&p, it.flags)).child(it.name.clone()))
+                .child(div().text_xs().text_color(p.muted).child(format!("{} {} · {}", tr("from"), it.from, it.location)))
+        });
+        div().id("ap-items").size_full().overflow_y_scroll().child(div().p_2().flex().flex_col().children(rows)).into_any_element()
+    }
+
+    fn render_players(&mut self, st: &State) -> AnyElement {
+        let p = self.pal;
+        let rows = st.players.iter().enumerate().map(|(i, pl)| {
+            let color = match pl.status {
+                30 => p.accent,
+                20 | 10 | 5 => p.info,
+                _ => p.dim,
+            };
+            div()
+                .id(("ap-player", i))
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .when(pl.me, |d| d.bg(p.accent_soft))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(pl.name.clone())).child(div().text_xs().text_color(p.muted).truncate().child(pl.game.clone())))
+                .child(tag(player_status(pl.status), color))
+        });
+        div().id("ap-players").size_full().overflow_y_scroll().child(div().p_2().flex().flex_col().gap_0p5().children(rows)).into_any_element()
+    }
+}
+
+impl Render for Companion {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.pal;
+        let st = self.feed.state();
+        let open_hints = st.hints.iter().filter(|h| !h.found).count();
+        let content = match self.tab {
+            Tab::Log => self.render_log(&st, cx),
+            Tab::Hints => self.render_hints(&st),
+            Tab::Items => self.render_items(&st),
+            Tab::Players => self.render_players(&st),
+        };
+        div()
+            .id("companion")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.window)
+            .text_color(p.text)
+            .font_family(".SystemUIFont")
+            .child(TitleBar::new().child(div().flex().items_center().gap_2().pl_1().child(icon(IconName::Globe).size_4().text_color(p.accent)).child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(self.title.clone()))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .bg(p.content)
+                    .child(self.render_header(&st))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1p5()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(self.tab_button("ap-tab-log", Tab::Log, IconName::ScrollText, tr("Log"), None, cx))
+                            .child(self.tab_button("ap-tab-hints", Tab::Hints, IconName::Lightbulb, tr("Hints"), Some(open_hints), cx))
+                            .child(self.tab_button("ap-tab-items", Tab::Items, IconName::Gift, tr("Items"), Some(st.items.len()), cx))
+                            .child(self.tab_button("ap-tab-players", Tab::Players, IconName::Users, tr("Players"), Some(st.players.len()), cx)),
+                    )
+                    .child(div().flex_1().min_h_0().child(content)),
+            )
+    }
+}

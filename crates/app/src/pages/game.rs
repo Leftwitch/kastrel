@@ -189,12 +189,14 @@ impl Workspace {
                 let (a, b, c, d, e, f, g, h, i) = (ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone());
                 let (c1, c2, c3) = (cur.clone(), cur.clone(), cur.clone());
                 let cz = ws.clone();
+                let az = ws.clone();
                 menu.separator()
                     .label(format!("{} \"{}\"", tr("Current profile"), cur))
                     .item(PopupMenuItem::new(tr("Customise (emoji, icon, banner)…")).icon(IconName::Palette).on_click(move |_, window, cx| crate::dialogs::profile_customize(cz.clone(), window, cx)))
                     .when(!is_default, |m| {
                         m.item(PopupMenuItem::new(tr("Rename…")).icon(IconName::Pencil).on_click(move |_, window, cx| crate::dialogs::profile_name(a.clone(), Some(c1.clone()), window, cx)))
                     })
+                    .item(PopupMenuItem::new(tr("Archipelago…")).icon(IconName::Globe).on_click(move |_, window, cx| crate::archipelago::dialog(az.clone(), window, cx)))
                     .item(PopupMenuItem::new(tr("Duplicate")).icon(IconName::Copy).on_click(move |_, _, cx| b.update(cx, |this, cx| this.duplicate_profile(&c2, cx))))
                     .item(PopupMenuItem::new(tr("Export as code (share with friends)")).icon(IconName::Share2).on_click(move |_, _, cx| c.update(cx, |this, cx| this.export_code(cx))))
                     .item(PopupMenuItem::new(tr("Export as file (.r2z)…")).icon(IconName::Upload).on_click(move |_, _, cx| d.update(cx, |this, cx| this.export_file(cx))))
@@ -296,6 +298,7 @@ impl Workspace {
         let outdated = self.packages().map(|l| self.mods.iter().filter(|m| kastrel_core::deps::is_outdated(m, &l).is_some()).count()).unwrap_or(0);
         let platform = kastrel_core::ecosystem::platform_label(&self.platform).to_string();
         let moving = self.moving;
+        let (ap_on, ap_ready) = (self.ap.enabled, self.ap.enabled && self.ap.is_complete());
         // avatar = exactly title line + gap + profile row, so top and bottom line up
         let title_h = 38. - 14. * t;
         let row_gap = 12. - 7. * t;
@@ -398,6 +401,7 @@ impl Workspace {
                                     ),
                             )
                             .when(show_chip && details_opacity > 0.05, |d| d.child(div().flex_shrink_0().opacity(details_opacity).child(self.storage_chip(cx))))
+                            .when(ap_on, |d| d.child(Button::new("ap-hero").flex_shrink_0().h(px(40.)).map(|b| if share_label { b.px_4().label("Archipelago") } else { b.w(px(40.)) }).icon(IconName::Globe).tooltip(if ap_ready { tr("Open the Archipelago companion window") } else { tr("Enter the Archipelago connection for this profile") }).on_click(cx.listener(move |this, _, window, cx| if ap_ready { this.open_companion(cx) } else { crate::archipelago::dialog(cx.entity(), window, cx) }))))
                             .child(Button::new("share").flex_shrink_0().h(px(40.)).map(|b| if share_label { b.px_4().label(tr("Share")) } else { b.w(px(40.)) }).icon(IconName::Share2).tooltip(tr("Share this profile as a code or file")).on_click(cx.listener(|_, _, window, cx| crate::dialogs::share(cx.entity(), window, cx))))
                             .child(div().flex_shrink_0().child(self.render_play_button(compact_play, cx))),
                     )),
@@ -433,7 +437,7 @@ impl Workspace {
                     .when(collapsed, |d| {
                         let fade = ((t - 0.62) / 0.38).clamp(0., 1.);
                         d.child(div().flex_1())
-                            .child(div().opacity(fade).flex_shrink_0().flex().items_center().gap_2().when(bar_share, |d| d.child(Button::new("share").ghost().icon(IconName::Share2).tooltip(tr("Share this profile as a code or file")).on_click(cx.listener(|_, _, window, cx| crate::dialogs::share(cx.entity(), window, cx))))).child(self.render_play_button(bar_compact_play, cx)))
+                            .child(div().opacity(fade).flex_shrink_0().flex().items_center().gap_2().when(ap_on, |d| d.child(Button::new("ap-bar").ghost().icon(IconName::Globe).tooltip(if ap_ready { tr("Open the Archipelago companion window") } else { tr("Enter the Archipelago connection for this profile") }).on_click(cx.listener(move |this, _, window, cx| if ap_ready { this.open_companion(cx) } else { crate::archipelago::dialog(cx.entity(), window, cx) })))).when(bar_share, |d| d.child(Button::new("share").ghost().icon(IconName::Share2).tooltip(tr("Share this profile as a code or file")).on_click(cx.listener(|_, _, window, cx| crate::dialogs::share(cx.entity(), window, cx))))).child(self.render_play_button(bar_compact_play, cx)))
                     }),
             )
     }

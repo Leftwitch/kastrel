@@ -25,9 +25,10 @@ impl Workspace {
         let profile_dir = self.profile_dir();
         let pname = self.profile.clone();
         let tx = self.tx.clone();
+        let share = self.ap_share_for_export();
         cx.spawn(async move |_, _| {
             if let Ok(Ok(Some(path))) = rx.await {
-                std::thread::spawn(move || match export::build_r2z(&profile_dir, &pname, &path) {
+                std::thread::spawn(move || match export::build_r2z_with(&profile_dir, &pname, &path, share) {
                     Ok(_) => {
                         fsutil::reveal_path(&path);
                         let _ = tx.send(Msg::Toast(format!("Exported profile to {}", path.display())));
@@ -52,8 +53,9 @@ impl Workspace {
         let profile_dir = self.profile_dir();
         let pname = self.profile.clone();
         let tx = self.tx.clone();
+        let share = self.ap_share_for_export();
         std::thread::spawn(move || {
-            let r = export::build_r2z(&profile_dir, &pname, &dest).and_then(|_| export::upload_code(&dest));
+            let r = export::build_r2z_with(&profile_dir, &pname, &dest, share).and_then(|_| export::upload_code(&dest));
             let _ = tx.send(Msg::CodeExported(r));
         });
         self.toast(tr("Uploading profile…"));
@@ -124,6 +126,10 @@ impl Workspace {
                 if let Err(e) = res {
                     let _ = fsutil::remove_dir_if_exists(&tmp);
                     return Err(e);
+                }
+                // an Archipelago connection that was shared with the profile
+                if let Some(ap) = kastrel_core::archipelago::adopt_shared(&tmp) {
+                    let _ = kastrel_core::archipelago::prepare_launch(&tmp, &game, &ap, &kastrel_core::archipelago::Recipes::current());
                 }
                 if update_existing {
                     let final_dir = profiles_dir.join(&target);

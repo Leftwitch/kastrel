@@ -35,9 +35,25 @@ Release builds look for a new version once a day and ask before installing anyth
 
 The updater can only reach releases of a public repository.
 
+## Archipelago
+The game's Archipelago mod is not pointed at the real server but at Kastrel's local proxy (`crates/core/src/archipelago/proxy.rs`). The proxy opens the connection to the server, replaces slot name and password of the game's login with the profile's, passes everything else through and reads along for the companion window. `ws.rs` is the WebSocket client used towards the server; it exists because Archipelago wants compressed connections.
+
+Kastrel does not talk to a game directly. Per game, a recipe in `crates/core/src/archipelago/recipes.json` says how the connection data of a profile reaches the game's own Archipelago mod:
+
+- `config`: the mod reads its connection from a BepInEx config file. Kastrel writes the values before the game starts.
+- `bridge`: the bridge plugin calls the mod's own connect function inside the game. The recipe names a trigger (`method:Type.Method`, `scene:Name` or `start`), conditions to wait for, conditions that must hold, and the steps. The language is described at the top of `bridge/Script.cs`.
+- `manual`: lines the player types in the game; Kastrel shows them with a copy button.
+
+To support another game, read its Archipelago mod's source, add a recipe, raise `revision`, and add stand-ins for the classes the recipe touches to `bridge/tests/Program.cs`. Set `tested` to true once someone has seen it work in the game. Released versions download the list from the `main` branch, so a recipe reaches players without a new release.
+
+The bridge is a single .NET 3.5 plugin without references to any game. After changing it, run `bridge/build.ps1` (needs the .NET SDK): it builds, runs the recipe checks and copies the DLL to `crates/core/assets/`, from where Kastrel embeds it. Commit that DLL together with the source.
+
+`cargo run -p kastrel-core --example ap_probe -- <host> <port> [slot] [password] [--watch]` looks at a room from the command line, and `--example ap_proxy -- <host> <port> <slot> [password] [local port]` runs the proxy on its own. Pointing `ap_probe` at the proxy tests the whole path without a game.
+
 ## Layout
-- `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser, self-update).
-- `crates/app`: the GPUI app (workspace, pages, dialogs, tray, single instance, i18n, updater UI).
+- `crates/core`: all logic, with no UI (ecosystem, detection, profiles, mods.yml, Thunderstore API, install engine, export/import, launching, cfg parser, self-update, Archipelago client and recipes).
+- `crates/app`: the GPUI app (workspace, pages, dialogs, tray, single instance, i18n, updater UI, Archipelago dialog and companion window).
+- `bridge/`: the Archipelago bridge plugin for BepInEx games (C#) and its checks.
 - `installer/`: the Windows installer script.
 - `docs/`: specifications of r2modman's behaviour that the compatibility work is based on.
 - `tools/`: PowerShell helpers for screenshots and UI automation during development.

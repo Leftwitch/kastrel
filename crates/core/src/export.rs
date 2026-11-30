@@ -120,8 +120,16 @@ pub fn export_file_list(profile: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Write `<dest>` as an r2z export of `profile`.
+/// Write `<dest>` as an r2z export of `profile`. Archipelago connection data stays out.
 pub fn build_r2z(profile: &Path, profile_name: &str, dest: &Path) -> Result<u64> {
+    build_r2z_with(profile, profile_name, dest, None)
+}
+
+/// Like [`build_r2z`]; with `share` the export also carries the profile's Archipelago
+/// connection, so the receiver gets a profile that is ready to play.
+pub fn build_r2z_with(profile: &Path, profile_name: &str, dest: &Path, share: Option<crate::archipelago::Share>) -> Result<u64> {
+    let ap = crate::archipelago::load(profile);
+    let share = share.filter(|_| ap.enabled && ap.is_complete());
     let mods = read_mod_list(profile)?;
     if mods.is_empty() {
         return Err(Error::new("Profile is empty", "The profile must contain at least one mod to export it as a file."));
@@ -138,13 +146,22 @@ pub fn build_r2z(profile: &Path, profile_name: &str, dest: &Path) -> Result<u64>
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zw.start_file("export.r2x", opts)?;
     zw.write_all(fmt.to_yaml().as_bytes())?;
+    let recipes = crate::archipelago::Recipes::current();
     let cfg = profile.join("BepInEx").join("config");
     if cfg.is_dir() {
         for f in fsutil::recursive_files(&cfg) {
             let rel = fsutil::relative(&cfg, &f).to_string_lossy().replace('\\', "/");
             zw.start_file(format!("config/{rel}"), opts)?;
-            let mut r = std::fs::File::open(&f)?;
-            std::io::copy(&mut r, &mut zw)?;
+            // Archipelago connection data (address, slot, password) only leaves with `share`
+            let private = recipes.recipes.iter().filter_map(|r| r.config.as_ref()).any(|c| c.file.eq_ignore_ascii_case(&format!("BepInEx/config/{rel}")));
+            let redacted = if private { std::fs::read_to_string(&f).ok().and_then(|t| crate::archipelago::redact_for_export(&format!("BepInEx/config/{rel}"), &t, &recipes, share.map(|s| (&ap, s)))) } else { None };
+            match redacted {
+                Some(t) => zw.write_all(t.as_bytes())?,
+                None => {
+                    let mut r = std::fs::File::open(&f)?;
+                    std::io::copy(&mut r, &mut zw)?;
+                }
+            }
         }
     }
     // Kastrel extras (emoji, icon, banner) - r2modman ignores these
@@ -156,6 +173,10 @@ pub fn build_r2z(profile: &Path, profile_name: &str, dest: &Path) -> Result<u64>
             let mut r = std::fs::File::open(&f)?;
             std::io::copy(&mut r, &mut zw)?;
         }
+    }
+    if let Some(share) = share {
+        zw.start_file(crate::archipelago::SHARE_FILE, opts)?;
+        zw.write_all(crate::archipelago::shared_json(&ap, share).as_bytes())?;
     }
     for f in export_file_list(profile) {
         // r2modman writes OS separators here; we use forward slashes (both are accepted on import)
@@ -293,6 +314,10 @@ pub fn extract_configs(zip_path: &Path, profile: &Path) -> Result<()> {
             continue;
         }
         if BLOCKED_EXTS.iter().any(|x| lname.ends_with(x)) {
+            continue;
+        }
+        // data that only this computer writes (Archipelago settings, bridge instructions)
+        if lname.replace('\\', "/").starts_with("_state/kastrel-local/") {
             continue;
         }
         let base = if name.starts_with("config/") || name.starts_with("config\\") { profile.join("BepInEx") } else { profile.to_path_buf() };

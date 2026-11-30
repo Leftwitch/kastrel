@@ -2,7 +2,7 @@ use std::fmt;
 
 /// User-facing error: a short title, a message and an optional suggestion
 /// (mirrors r2modman's `R2Error(name, message, solution)`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     pub title: String,
     pub message: String,

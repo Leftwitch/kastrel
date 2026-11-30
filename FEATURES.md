@@ -118,6 +118,19 @@ General / Game not starting / Mods not appearing, current launch arguments with 
 - No bridge mod is needed, because the loader receives the profile path on launch; only the loader files go into the game folder.
 - The game header shows how much space the game's mods use and how much is free on the drive.
 
+## Archipelago (Kastrel extra)
+- A profile can be an **Archipelago profile** (checkbox when creating it, or "Archipelago…" in the profile menu): server, slot name, password, and whether you host or join. "Check connection" tests the login and offers the room's slots to pick from. A room link of an Archipelago website works in place of the address.
+- The data is stored in `_state/kastrel-local/`. **Sharing** an Archipelago profile asks what goes along: the connection (server and slot), optionally the password, and whether the receiver joins or hosts. The receiver's Kastrel takes it over on import, so a friend gets a profile that is ready to play. Shared without the connection, exports also blank the values that a recipe wrote into a mod's config file.
+- Saving an Archipelago profile installs the game's Archipelago mod if it is missing. With nothing entered yet, the dialog starts from the connection the mod already has in its config, and the slot is picked from a dropdown once the room's players are known (room link, or a first successful login; the list is remembered).
+- **Recipes** (`crates/core/src/archipelago/recipes.json`) say per game how the data reaches the game's own Archipelago mod: write its config file, call its connect function through the bridge plugin, or show the values for copying. A newer list is downloaded from the repository, so supporting another game needs no new Kastrel version.
+- The **bridge** (`bridge/`, one BepInEx 5 plugin for all games) is placed into the profile by Kastrel when a recipe needs it. It only acts for the host; with "I join a friend" it is removed.
+- The game connects **through Kastrel**: a local proxy (`127.0.0.1` and a port that stays the same per profile) logs in at the real server with the profile's slot and password, so what the game is told does not matter and the slot has a single connection. Kastrel has to be running while the game is played.
+- The **companion window** reads along on that connection: live log with chat, hints (what I wait for, what others wait for in my world), received items, players and their status. It opens from the game header and, if wanted, when the game starts. Where the game does not connect on this computer (joining a friend's lobby), it logs in as a viewer of its own.
+- Connections to the server are compressed, as Archipelago asks of clients.
+- In the installed list the game's Archipelago mod, everything it needs and the bridge form their own locked group, apart from the mods added on top.
+- Lethal Company keeps the connection inside the save. On a new save the bridge connects by itself; a normal save with progress is never turned into an Archipelago save. An existing Archipelago save of the same slot is pointed at Kastrel right before the mod loads it, so it keeps working when the address changes. R.E.P.O. keeps its Archipelago progress per slot and seed, independent of the save.
+- Status: recipes exist for Lethal Company (APLC) and R.E.P.O. The client, the dialog and the companion window are tested against a stand-in server, the recipes against stand-ins of the mods' classes. Both games are confirmed end to end against a real Archipelago server: R.E.P.O. connects in the main menu, Lethal Company on hosting a new save and on loading an existing Archipelago save, each through the proxy with the companion window filling from the game's connection.
+
 ## Other
 | Feature | Status |
 |---|---|

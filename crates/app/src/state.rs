@@ -169,6 +169,10 @@ pub enum Msg {
     UpdateChecked { manual: bool, result: Result<Option<kastrel_core::update::Release>, Error> },
     UpdateProgress { done: u64, total: u64 },
     UpdateInstalled(Result<(), Error>),
+    /// "Check connection" in the Archipelago dialog finished.
+    ApChecked(Result<crate::archipelago::CheckOutcome, Error>),
+    /// A newer Archipelago recipe list was downloaded.
+    ApRecipes,
 }
 
 /// Self-update progress shown in the status bar.

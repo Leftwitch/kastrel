@@ -94,6 +94,14 @@ impl Paths {
     pub fn trash_dir(&self) -> PathBuf {
         self.app_dir.join("trash")
     }
+    /// Downloaded Archipelago recipes (how each game's Archipelago mod gets its connection).
+    pub fn archipelago_recipes(&self) -> PathBuf {
+        self.app_dir.join("archipelago").join("recipes.json")
+    }
+    /// Cached Archipelago data packages (id to name tables), one file per checksum.
+    pub fn archipelago_packages(&self) -> PathBuf {
+        self.app_dir.join("archipelago").join("datapackage")
+    }
     pub fn log_file(&self) -> PathBuf {
         self.app_dir.join("log.txt")
     }

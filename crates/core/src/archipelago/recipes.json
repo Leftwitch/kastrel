@@ -1,0 +1,76 @@
+{
+  "revision": 1,
+  "recipes": [
+    {
+      "game": "LethalCompany",
+      "ap_game": "Lethal Company",
+      "package": "APLC-APLC",
+      "host_only": true,
+      "tested": true,
+      "manual": ["/connect {host}:{port}", "{slot}", "{password_or_n}"],
+      "manual_where": "chat",
+      "bridge": {
+        "loader": "bepinex",
+        "plugin": "APLC",
+        "trigger": "method:Terminal.Start",
+        "delay": 2.0,
+        "timeout": 20.0,
+        "wait": ["notnull APLC.APLCNetworking::Instance"],
+        "guard": [
+          "isnull APLC.MultiworldHandler::Instance",
+          "istrue StartOfRound::Instance.IsServer",
+          "isfalse ES3::FileExists(GameNetworkManager::Instance.currentSaveFileName) || equal ES3::Load(\"Stats_DaysSpent\", GameNetworkManager::Instance.currentSaveFileName, 0) == 0 || equal ES3::Load(\"ArchipelagoSlot\", GameNetworkManager::Instance.currentSaveFileName, \"\") == $slot"
+        ],
+        "steps": [
+          "set info new APLC.ConnectionInfo($host, $port:int, $slot, $password)",
+          "call APLC.ChatHandler::SetConnectionInfo($host, $port:int, $slot, $password)",
+          "new APLC.MwState(info)",
+          "call APLC.APLCNetworking::Instance.SendConnection(info)"
+        ],
+        "before_guard": [
+          "equal ES3::Load(\"ArchipelagoSlot\", GameNetworkManager::Instance.currentSaveFileName, \"\") == $slot",
+          "notequal ES3::Load(\"ArchipelagoURL\", GameNetworkManager::Instance.currentSaveFileName, \"\") == $host || notequal ES3::Load(\"ArchipelagoPort\", GameNetworkManager::Instance.currentSaveFileName, 0) == $port"
+        ],
+        "before": [
+          "call ES3::Save(\"ArchipelagoURL\", $host, GameNetworkManager::Instance.currentSaveFileName)",
+          "call ES3::Save(\"ArchipelagoPort\", $port:int, GameNetworkManager::Instance.currentSaveFileName)",
+          "call ES3::Save(\"ArchipelagoPassword\", $password, GameNetworkManager::Instance.currentSaveFileName)"
+        ]
+      }
+    },
+    {
+      "game": "REPO",
+      "ap_game": "R.E.P.O",
+      "package": "Automagic-Archipelago_Randomizer_for_REPO",
+      "host_only": true,
+      "tested": true,
+      "manual": [],
+      "manual_where": "main_menu",
+      "config": {
+        "file": "BepInEx/config/Automagic.ArchipelagoREPO.cfg",
+        "section": "Connection",
+        "host": "Address",
+        "port": "Port",
+        "password": "Password",
+        "slot": "Slot Name"
+      },
+      "bridge": {
+        "loader": "bepinex",
+        "plugin": "Automagic.ArchipelagoREPO",
+        "trigger": "method:MainMenuOpen.Start",
+        "delay": 1.5,
+        "timeout": 20.0,
+        "wait": ["notnull RepoAP.Plugin::connection"],
+        "guard": ["isfalse RepoAP.Plugin::connection.connected"],
+        "steps": [
+          "set RepoAP.Plugin::apAddress $host",
+          "set RepoAP.Plugin::apPort $port",
+          "set RepoAP.Plugin::apPassword $password",
+          "set RepoAP.Plugin::apSlot $slot",
+          "call RepoAP.Plugin::connection.TryConnect($host, $port:int, $password, $slot)",
+          "call RepoAP.MenuBuilder::BuildConnectingPopUp()"
+        ]
+      }
+    }
+  ]
+}

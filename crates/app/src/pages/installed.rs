@@ -508,12 +508,56 @@ impl Workspace {
         }
 
         // the mod loader (BepInEx, MelonLoader, …) is always pinned on top, separated from the mods
-        let (loaders, others): (Vec<&InstalledMod>, Vec<&InstalledMod>) = visible.iter().partition(|m| self.eco.is_modloader(&game, &m.name));
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len() + 1);
+        let (loaders, rest): (Vec<&InstalledMod>, Vec<&InstalledMod>) = visible.iter().partition(|m| self.eco.is_modloader(&game, &m.name));
+        // an Archipelago profile shows its own mods (the game's Archipelago mod, what that needs,
+        // and the bridge Kastrel adds) as a group of their own, apart from what was added on top
+        let ap_locked = self.ap_locked_mods();
+        let (ap_mods, others): (Vec<&InstalledMod>, Vec<&InstalledMod>) = rest.into_iter().partition(|m| ap_locked.contains(&m.name));
+        let bridge = self.ap_bridge_active() && self.inst.search.read(cx).value().trim().is_empty();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(visible.len() + 4);
         for m in &loaders {
             rows.push(self.render_mod_row(m, &names, can_reorder, outdated.contains(&m.name), unlinked.contains(&m.name), &game, window, cx).into_any_element());
         }
-        if !loaders.is_empty() && !others.is_empty() {
+        if !ap_mods.is_empty() || bridge {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .child(icon(IconName::Lock).size_3p5().text_color(p.dim))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.dim).child(format!("Archipelago · {}", ap_mods.len() + bridge as usize)))
+                    .child(div().text_xs().text_color(p.dim).child(tr("Part of the Archipelago profile, managed by Kastrel")))
+                    .child(div().flex_1().h(px(1.)).bg(p.border))
+                    .into_any_element(),
+            );
+            if bridge {
+                rows.push(
+                    card(&p)
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().size(px(48.)).rounded(px(8.)).bg(p.accent_soft).flex_shrink_0().flex().items_center().justify_center().child(icon(IconName::Globe).size_6().text_color(p.accent)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().flex().items_center().gap_2().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child("Kastrel Archipelago Bridge")).child(tag("Archipelago", p.accent)))
+                                .child(div().text_xs().text_color(p.dim).truncate().child(format!("v{} {} Kastrel · {}", kastrel_core::archipelago::BRIDGE_VERSION, tr("by"), tr("connects the game to the multiworld by itself")))),
+                        )
+                        .child(icon(IconName::Lock).size_4().text_color(p.dim))
+                        .into_any_element(),
+                );
+            }
+            for m in &ap_mods {
+                rows.push(self.render_mod_row(m, &names, false, outdated.contains(&m.name), unlinked.contains(&m.name), &game, window, cx).into_any_element());
+            }
+        }
+        if (!loaders.is_empty() || !ap_mods.is_empty() || bridge) && !others.is_empty() {
             rows.push(
                 div()
                     .flex()
@@ -596,6 +640,8 @@ impl Workspace {
         let selected = self.inst.selected.contains(&m.name);
         let expanded = self.inst.expanded.contains(&m.name) || self.settings.expanded_cards && !self.inst.expanded.contains(&format!("!{}", m.name));
         let is_loader = self.eco.is_modloader(game, &m.name);
+        // belongs to the Archipelago setup: shown, but not to be switched off or removed
+        let ap_locked = self.ap_locked_mods().contains(&m.name);
         let issues = deps::issues(m, &self.mods);
         let pkg = self.packages().and_then(|l| l.get(&m.name).cloned());
         let deprecated = pkg.as_ref().map(|p| p.is_deprecated).unwrap_or(false);
@@ -646,6 +692,7 @@ impl Workspace {
                                     .child(m.display_name.clone()),
                             )
                             .when(is_loader, |d| d.child(tag(tr("Mod loader"), p.info)))
+                            .when(ap_locked, |d| d.child(tag("Archipelago", p.accent)))
                             .when(!m.enabled, |d| d.child(tag(tr("Disabled"), p.warning)))
                             .when(deprecated, |d| d.child(tag(tr("Deprecated"), p.danger)))
                             .when(outdated, |d| d.child(tag(format!("Update: v{}", pkg.as_ref().map(|p| p.latest().version_number.clone()).unwrap_or_default()), p.accent)))
@@ -654,7 +701,8 @@ impl Workspace {
                     )
                     .child(div().text_xs().text_color(p.dim).truncate().child(format!("v{} {} {}", m.version, tr("by"), m.author_name))),
             )
-            .when(!is_loader, |d| {
+            .when(ap_locked, |d| d.child(icon(IconName::Lock).size_4().text_color(p.dim)))
+            .when(!is_loader && !ap_locked, |d| {
                 let ws = ws.clone();
                 let n = name.clone();
                 d.child(
@@ -699,11 +747,13 @@ impl Workspace {
         let details = expanded.then(|| {
             let n = name.clone();
             let mut btns = div().flex().flex_wrap().gap_2().pt_2();
-            btns = btns.child(Button::new(SharedString::from(format!("un-{n}"))).small().danger().icon(IconName::Trash).label(tr("Uninstall")).on_click(cx.listener({
+            if !ap_locked {
+                btns = btns.child(Button::new(SharedString::from(format!("un-{n}"))).small().danger().icon(IconName::Trash).label(tr("Uninstall")).on_click(cx.listener({
                 let n = n.clone();
                 move |this, _, window, cx| this.request_uninstall(vec![n.clone()], window, cx)
             })));
-            if !is_loader {
+            }
+            if !is_loader && !ap_locked {
                 let en = m.enabled;
                 btns = btns.child(Button::new(SharedString::from(format!("tg-{n}"))).small().ghost().label(if en { tr("Disable") } else { tr("Enable") }).on_click(cx.listener({
                     let n = n.clone();
@@ -822,7 +872,7 @@ impl Workspace {
         row.context_menu({
             let m = m.clone();
             let ws = ws.clone();
-            move |menu, _, _| Self::mod_context_menu(ws.clone(), m.clone(), is_loader, outdated, menu)
+            move |menu, _, _| Self::mod_context_menu(ws.clone(), m.clone(), is_loader || ap_locked, outdated, menu)
         })
         .into_any_element()
     }

@@ -3,6 +3,7 @@
 //! On-disk formats are kept compatible with r2modman 3.2.x (see `docs/spec_core.md`):
 //! profiles, `mods.yml`, `_state` files, cache layout, `.r2z` exports and profile codes.
 
+pub mod archipelago;
 pub mod cfg;
 pub mod configs;
 pub mod deps;

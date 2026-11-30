@@ -145,6 +145,18 @@ pub struct Workspace {
     pub sidebar_anim: Option<(f32, Instant)>,
     pub meta: kastrel_core::profile::ProfileMeta,
     pub metas: HashMap<String, kastrel_core::profile::ProfileMeta>,
+    /// Archipelago settings of the current profile.
+    pub ap: kastrel_core::archipelago::ApProfile,
+    pub ap_check: crate::archipelago::ApCheck,
+    /// What of the Archipelago settings goes along when the profile is shared.
+    pub ap_share: crate::archipelago::ShareOptions,
+    /// Address typed in the Archipelago dialog that is checked once typing pauses.
+    pub ap_autocheck: Option<(Instant, String, String, String)>,
+    pub companion: Option<AnyWindowHandle>,
+    /// Local proxy the game of the current Archipelago profile connects through.
+    pub proxy: Option<kastrel_core::archipelago::proxy::Proxy>,
+    /// Redraw the whole window (open dialogs included) on the next frame.
+    pub needs_refresh: bool,
 }
 
 impl Workspace {
@@ -232,6 +244,13 @@ impl Workspace {
             sidebar_anim: None,
             meta: Default::default(),
             metas: HashMap::new(),
+            ap: Default::default(),
+            ap_check: Default::default(),
+            ap_share: Default::default(),
+            ap_autocheck: None,
+            companion: None,
+            proxy: None,
+            needs_refresh: false,
         };
         cx.observe_window_bounds(window, |this, window, _| {
             match window.window_bounds() {
@@ -268,6 +287,16 @@ impl Workspace {
             let cdn = thunderstore::check_cdn().ok();
             let _ = tx.send(Msg::Cdn(cdn));
             thunderstore::refresh_exclusions();
+        });
+        // Archipelago recipes: the newer of bundled and downloaded now, a fresh download in the background
+        let recipes_file = self.paths.archipelago_recipes();
+        kastrel_core::archipelago::Recipes::set_current(kastrel_core::archipelago::Recipes::load(&recipes_file));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(r)) = kastrel_core::archipelago::Recipes::update(&recipes_file) {
+                kastrel_core::archipelago::Recipes::set_current(r);
+                let _ = tx.send(Msg::ApRecipes);
+            }
         });
         let tx = self.tx.clone();
         let cache = self.paths.ecosystem_cache();
@@ -332,6 +361,8 @@ impl Workspace {
             }
         }
         self.watch_game(cx);
+        self.poll_ap_autocheck();
+        changed |= self.needs_refresh;
         if self.storage_dirty && self.storage_last.elapsed() > Duration::from_secs(2) {
             self.storage_dirty = false;
             self.storage_last = Instant::now();
@@ -461,7 +492,12 @@ impl Workspace {
                 if self.settings.tray_while_playing {
                     self.hide_to_tray();
                 }
+                if self.ap.enabled && self.ap.is_complete() && self.ap.companion_on_launch {
+                    self.open_companion(cx);
+                }
             }
+            Msg::ApChecked(result) => self.on_ap_checked(result),
+            Msg::ApRecipes => self.needs_refresh = true,
             Msg::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
             Msg::UpdateProgress { done, total } => self.on_update_progress(done, total),
             Msg::UpdateInstalled(result) => self.on_update_installed(result),
@@ -496,6 +532,9 @@ impl Workspace {
     }
 
     pub fn flush_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.needs_refresh) {
+            window.refresh();
+        }
         if !self.offered_r2 {
             self.offered_r2 = true;
             let r2 = Paths::r2modman_dir();
@@ -618,6 +657,8 @@ impl Workspace {
             let p = self.game_settings.last_selected_profile.clone();
             self.profile = if self.profiles.contains(&p) { p } else { profile::DEFAULT.into() };
             self.meta = self.metas.get(&self.profile).cloned().unwrap_or_default();
+            // the profile is only known now: its Archipelago settings and proxy
+            self.load_ap();
             let _ = std::fs::create_dir_all(self.profile_dir());
             self.reload_mods();
             self.inst.reset();
@@ -698,11 +739,13 @@ impl Workspace {
         self.profile_counts = self.profiles.iter().map(|p| (p.clone(), read_mod_list(&dir.join(p)).map(|m| m.len()).unwrap_or(0))).collect();
         self.metas = self.profiles.iter().map(|p| (p.clone(), profile::load_meta(&dir.join(p)))).collect();
         self.meta = self.metas.get(&self.profile).cloned().unwrap_or_default();
+        self.load_ap();
     }
 
     pub fn select_profile(&mut self, name: &str, cx: &mut Context<Self>) {
         self.profile = name.to_string();
         self.meta = self.metas.get(name).cloned().unwrap_or_default();
+        self.load_ap();
         self.hero_scroll.set_offset(point(px(0.), px(0.)));
         self.game_settings.last_selected_profile = name.to_string();
         let _ = self.game_settings.save(&self.paths, &self.sid());
@@ -794,8 +837,11 @@ impl Workspace {
     }
 
     pub fn set_enabled(&mut self, names: Vec<String>, enable: bool, record: bool) {
+        // mods of the Archipelago setup stay on
+        let locked = if enable { Default::default() } else { self.ap_locked_mods() };
         let names: Vec<String> = names
             .into_iter()
+            .filter(|n| !locked.contains(n))
             .filter(|n| self.mods.iter().any(|m| &m.name == n && m.enabled != enable && !self.eco.is_modloader(self.game.as_ref().unwrap(), n)))
             .collect();
         if names.is_empty() {
@@ -812,6 +858,9 @@ impl Workspace {
     }
 
     pub fn uninstall(&mut self, names: Vec<String>) {
+        // mods of the Archipelago setup stay installed
+        let locked = self.ap_locked_mods();
+        let names: Vec<String> = names.into_iter().filter(|n| !locked.contains(n)).collect();
         let removed: Vec<(usize, InstalledMod)> =
             self.mods.iter().enumerate().filter(|(_, m)| names.contains(&m.name)).map(|(i, m)| (i, m.clone())).collect();
         if removed.is_empty() {
@@ -1147,7 +1196,16 @@ impl Workspace {
         let extra = self.game_settings.launch_parameters.clone();
         let tx = self.tx.clone();
         let g2 = game.clone();
+        // the game connects through Kastrel: have the proxy listening before it starts
+        self.ensure_proxy();
+        let ap = self.ap.clone();
         self.worker.run(move || {
+            if mode == Mode::Modded {
+                // Archipelago: fill in the config of the game's mod and instruct the bridge (or remove both)
+                if let Err(e) = kastrel_core::archipelago::prepare_launch(&profile, &g2, &ap, &kastrel_core::archipelago::Recipes::current()) {
+                    let _ = tx.send(Msg::Error(e));
+                }
+            }
             let req = kastrel_core::launch::LaunchRequest {
                 game: &g2,
                 platform: &platform,
@@ -1730,7 +1788,7 @@ impl Render for Workspace {
         if gpui_kit::component::ActiveTheme::theme(&**cx).button_primary != self.pal.accent {
             theme::apply(&self.pal, cx);
         }
-        if !self.offered_r2 || !self.pending_errors.is_empty() || !self.pending_toasts.is_empty() || self.set.exported_code.is_some() || self.set.import_pending.is_some() || self.set.local_import_pending.is_some() {
+        if self.needs_refresh || !self.offered_r2 || !self.pending_errors.is_empty() || !self.pending_toasts.is_empty() || self.set.exported_code.is_some() || self.set.import_pending.is_some() || self.set.local_import_pending.is_some() {
             cx.defer_in(window, |this, window, cx| this.flush_ui(window, cx));
         }
         let p = self.pal;
